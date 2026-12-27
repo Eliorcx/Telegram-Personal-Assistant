@@ -79,7 +79,7 @@ Groq is only the language/voice understanding provider; never claim an action ha
 Allowed actions:
 chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chats,
 list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
-statistics, list_folders, create_folder, edit_folder, delete_folder, get_privacy, set_privacy, list_stickers, list_blocked, chat_info, pinned_messages, list_admins, message_link,
+statistics, list_folders, create_folder, edit_folder, delete_folder, add_chat_to_folder, remove_chat_from_folder, get_privacy, set_privacy, list_stickers, list_blocked, chat_info, pinned_messages, list_admins, message_link,
 list_topics, create_topic, close_topic, reopen_topic, delete_topic_history,
 send_poll, vote_poll, send_location, send_contact, restrict_member, unrestrict_member,
 set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
@@ -333,6 +333,36 @@ async def run_action(obj):
             return "What should the folder's new name be?"
         set_pending("edit_folder", folder_id=folder_id, folder_title=title)
         return f"Confirm renaming folder {folder_id} to '{title}'? Reply yes or no."
+    if action in ("add_chat_to_folder", "remove_chat_from_folder"):
+        try:
+            folder_id = int(obj.get("folder_id") or 0)
+        except (TypeError, ValueError):
+            return "Tell me the folder ID from your folder list."
+        result = await account(functions.messages.GetDialogFiltersRequest())
+        folder = next((x for x in getattr(result, "filters", []) if getattr(x, "id", 0) == folder_id and folder_id > 1), None)
+        if folder is None:
+            return "I couldn't find that custom folder ID."
+        entity = await resolve(target_text)
+        peer = utils.get_input_peer(entity)
+        included = list(getattr(folder, "include_peers", []) or [])
+        excluded = list(getattr(folder, "exclude_peers", []) or [])
+        def same_peer(item):
+            return any(getattr(item, field, None) == getattr(peer, field, None)
+                       for field in ("user_id", "chat_id", "channel_id")
+                       if getattr(peer, field, None) is not None)
+        if action == "add_chat_to_folder":
+            included = [x for x in included if not same_peer(x)]
+            included.append(peer)
+            excluded = [x for x in excluded if not same_peer(x)]
+        else:
+            included = [x for x in included if not same_peer(x)]
+            excluded = [x for x in excluded if not same_peer(x)]
+        set_pending("update_folder_peers", folder_id=folder_id,
+                    folder_title=getattr(getattr(folder, "title", None), "text", "Folder"),
+                    include_peers=included, exclude_peers=excluded,
+                    operation=action, chat_name=display_name(entity))
+        verb = "add" if action == "add_chat_to_folder" else "remove"
+        return f"Confirm {verb} {display_name(entity)} {'to' if verb == 'add' else 'from'} folder '{getattr(getattr(folder, 'title', None), 'text', 'Folder')}'? Reply yes or no."
     if action == "get_privacy":
         key_name = str(obj.get("privacy_key", obj.get("query", "last_seen"))).strip().casefold()
         privacy_keys = {
@@ -805,6 +835,16 @@ async def execute_confirmed(item):
     if kind == "delete_folder":
         await account(functions.messages.UpdateDialogFilterRequest(id=item["folder_id"], filter=None))
         return f"Chat folder '{item['folder_title']}' deleted. Your chats were not deleted."
+    if kind == "update_folder_peers":
+        result = await account(functions.messages.GetDialogFiltersRequest())
+        folder = next((x for x in getattr(result, "filters", []) if getattr(x, "id", None) == item["folder_id"]), None)
+        if folder is None:
+            raise ValueError("That chat folder no longer exists.")
+        folder.include_peers = item["include_peers"]
+        folder.exclude_peers = item["exclude_peers"]
+        await account(functions.messages.UpdateDialogFilterRequest(id=item["folder_id"], filter=folder))
+        verb = "added to" if item["operation"] == "add_chat_to_folder" else "removed from"
+        return f"{item['chat_name']} {verb} folder '{item['folder_title']}'."
     if kind == "set_privacy":
         key_map = {
             "phone_number": types.InputPrivacyKeyPhoneNumber,
