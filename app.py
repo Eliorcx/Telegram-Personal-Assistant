@@ -459,10 +459,10 @@ async def run_action(obj):
             set_pending("send_location", target=entity, latitude=latitude, longitude=longitude)
             return f"Confirm sharing these coordinates with {display_name(entity)}? Reply yes or no."
         if action == "send_contact":
-            phone = re.sub(r"[\\s()-]", "", str(obj.get("contact_phone", obj.get("phone", ""))))
+            phone = re.sub(r"[\s()-]", "", str(obj.get("contact_phone", obj.get("phone", ""))))
             first = str(obj.get("contact_first_name", obj.get("first_name", ""))).strip()
             last = str(obj.get("contact_last_name", obj.get("last_name", ""))).strip()
-            if not re.fullmatch(r"\\+?\\d{7,16}", phone) or not first:
+            if not re.fullmatch(r"\+?\d{7,16}", phone) or not first:
                 return "Provide the contact's international phone number and first name."
             set_pending("send_contact", target=entity, phone=phone, first_name=first, last_name=last)
             return f"Confirm sharing {first} {last} ({phone}) with {display_name(entity)}? Reply yes or no."
