@@ -70,7 +70,7 @@ Groq is only the language/voice understanding provider; never claim an action ha
 Allowed actions:
 chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chats,
 list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
-set_username, list_sessions, revoke_session, profile_photo, set_profile_photo,
+set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
 delete_profile_photo, history, search, send, send_media, reply, edit, delete, forward,
 pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
 unarchive, mute, unmute, mark_read, mark_unread, join, leave, create_group,
@@ -345,6 +345,7 @@ async def run_action(obj):
         return "Confirm deleting your current Telegram profile photo? Reply yes or no."
     if action in ("send", "send_media", "reply", "edit", "delete", "forward",
                   "pin_message", "unpin_message", "set_reaction", "clear_reaction",
+                  "block_user", "unblock_user",
                   "download_media", "join", "leave", "mute", "unmute", "mark_read",
                   "mark_unread", "archive", "unarchive", "add_member", "remove_member",
                   "promote_admin", "set_chat_title", "set_chat_about", "invite_link",
@@ -394,6 +395,9 @@ async def run_action(obj):
                 return f"Confirm changing the reaction on message {message.id}? Reply yes or no."
             path = await account.download_media(message)
             return f"Downloaded media: {os.path.basename(path)}" if path else "That message has no downloadable media."
+        if action in ("block_user", "unblock_user"):
+            set_pending(action, target=entity)
+            return f"Confirm {'blocking' if action == 'block_user' else 'unblocking'} {display_name(entity)}? Reply yes or no."
         if action in ("archive", "unarchive"):
             await account.edit_folder(entity, folder=1 if action == "archive" else 0)
             log_action(action, display_name(entity))
@@ -558,6 +562,12 @@ async def execute_confirmed(item):
     if kind == "forward":
         await account.forward_messages(item["target"], item["message_id"], item["source"])
         return "Message forwarded."
+    if kind == "block_user":
+        await account(functions.contacts.BlockRequest(item["target"]))
+        return "User blocked."
+    if kind == "unblock_user":
+        await account(functions.contacts.UnblockRequest(item["target"]))
+        return "User unblocked."
     if kind == "join":
         await account(functions.channels.JoinChannelRequest(item["target"]))
         return "Join request completed."
