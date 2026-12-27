@@ -88,14 +88,14 @@ delete_profile_photo, history, search, send, send_media, send_voice, send_video_
 pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
 unarchive, mute, unmute, mark_read, mark_unread, join, leave, create_group,
 create_channel, add_member, remove_member, promote_admin, set_chat_title,
-set_chat_about, invite_link, list_participants, save_message, draft, search_media, unread_mentions, list_saved_messages,
+set_chat_about, invite_link, list_invite_links, revoke_invite_link, set_slow_mode, list_admin_log, list_participants, save_message, draft, search_media, unread_mentions, list_saved_messages,
 schedule, list_scheduled, cancel_scheduled, add_auto_reply, list_auto_replies,
 delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
 triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
 reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,media_type,
-poll_question,poll_options,poll_option,latitude,longitude,contact_phone,contact_first_name,contact_last_name,until_seconds.
+poll_question,poll_options,poll_option,latitude,longitude,contact_phone,invite_link,seconds,,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
 ask a question. For automatic replies, target may be one group/channel name or public t.me link, or targets may contain several joined groups/channels. If no target is specified, the rule applies to all joined groups/channels. Never auto-join private invite links to create a rule. Confirm automation creation by showing its scope, trigger, and exact reply. For send, reply, forward, media, group/channel administration, and destructive changes, prepare a confirmation before doing it. Never expose secrets.
@@ -593,7 +593,7 @@ async def run_action(obj):
                   "block_user", "unblock_user",
                   "download_media", "join", "leave", "mute", "unmute", "mark_read",
                   "mark_unread", "archive", "unarchive", "add_member", "remove_member",
-                  "promote_admin", "restrict_member", "unrestrict_member", "set_chat_title", "set_chat_about", "invite_link",
+                  "promote_admin", "restrict_member", "unrestrict_member", "set_chat_title", "set_chat_about", "invite_link", "list_invite_links", "revoke_invite_link", "set_slow_mode", "list_admin_log",
                   "list_participants", "list_admins", "pinned_messages", "message_link",
                   "save_message", "draft", "search_media", "unread_mentions", "list_saved_messages", "create_topic", "close_topic", "reopen_topic", "delete_topic_history"):
         entity = await resolve(target_text) if target_text and action not in ("save_message",) else None
@@ -754,6 +754,43 @@ async def run_action(obj):
         if action == "invite_link":
             result = await account(functions.messages.ExportChatInviteRequest(entity))
             return f"Invite link: {result.link}"
+        if action == "list_invite_links":
+            if not is_group_or_channel(entity):
+                return "Invite links can only be managed for groups and channels."
+            result = await account(functions.messages.GetExportedChatInvitesRequest(
+                peer=entity, admin_id=types.InputUserSelf(), revoked=False,
+                offset_date=None, offset_link="", limit=100))
+            rows = []
+            for invite in getattr(result, "invites", []):
+                rows.append(f"{getattr(invite, 'link', 'Unknown link')} | uses: {getattr(invite, 'usage', 0)} | revoked: {getattr(invite, 'revoked', False)}")
+            return "\n\n".join(rows) or "No active invite links were returned."
+        if action == "revoke_invite_link":
+            link = str(obj.get("invite_link", obj.get("text", ""))).strip()
+            if not link:
+                return "Provide the exact invite link to revoke."
+            set_pending("revoke_invite_link", target=entity, invite_link=link)
+            return f"Confirm revoking this invite link in {display_name(entity)}? Anyone using that link afterward will no longer be able to join. Reply yes or no."
+        if action == "set_slow_mode":
+            try:
+                seconds = max(0, min(21600, int(obj.get("seconds", 0))))
+            except (TypeError, ValueError):
+                return "Provide slow mode in seconds (0 to 21600)."
+            if not getattr(entity, "megagroup", False):
+                return "Slow mode is available for supergroups, not broadcast channels or private chats."
+            set_pending("set_slow_mode", target=entity, seconds=seconds)
+            return f"Confirm setting slow mode in {display_name(entity)} to {seconds} seconds? Use 0 to disable. Reply yes or no."
+        if action == "list_admin_log":
+            if not (getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False)):
+                return "Admin logs are available for supergroups and channels."
+            result = await account(functions.channels.GetAdminLogRequest(
+                channel=entity, q="", events_filter=None, admins=None,
+                max_id=0, min_id=0, limit=50))
+            rows = []
+            for event in getattr(result, "events", []):
+                actor = getattr(event, "user_id", "unknown")
+                action_obj = getattr(event, "action", None)
+                rows.append(f"{getattr(event, 'date', '')} | admin {actor} | {type(action_obj).__name__}")
+            return "\n\n".join(rows) or "No administrator activity was returned."
         if action == "list_participants":
             rows = []
             async for person in account.iter_participants(entity, limit=200):
@@ -1028,6 +1065,14 @@ async def execute_confirmed(item):
             ]
         ))
         return f"Privacy updated: {item['privacy_key']} is now visible to {item['privacy_value']}."
+    if kind == "revoke_invite_link":
+        await account(functions.messages.DeleteExportedChatInviteRequest(
+            peer=item["target"], link=item["invite_link"]))
+        return "Invite link revoked."
+    if kind == "set_slow_mode":
+        await account(functions.channels.ToggleSlowModeRequest(
+            channel=item["target"], seconds=item["seconds"]))
+        return "Slow mode updated."
     if kind == "send":
         kwargs = {"reply_to": item["topic_id"]} if item.get("topic_id") else {}
         await account.send_message(item["target"], item["text"], **kwargs)
@@ -1497,7 +1542,7 @@ async def health(request):
         "groq_configured": bool(GROQ_API_KEY),
         "features": ["messaging", "contacts", "groups", "channels", "media",
                      "reactions", "profile", "sessions", "scheduling", "auto_replies",
-                     "global_group_channel_automation", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending"]
+                     "global_group_channel_automation", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log"]
     })
 
 
