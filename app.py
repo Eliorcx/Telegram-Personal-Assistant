@@ -1623,14 +1623,14 @@ async def groq_speak(text_value, voice="autumn"):
             "https://api.groq.com/openai/v1/audio/speech",
             headers={"Authorization": "Bearer " + GROQ_API_KEY},
             json={"model": GROQ_TTS_MODEL, "input": text_value[:4000],
-                  "voice": voice, "response_format": "wav"}
+                  "voice": voice, "response_format": "mp3"}
         ) as response:
             if response.status >= 400:
                 detail = await response.text()
                 log.error("Groq TTS error %s: %s", response.status, detail[:1000])
                 raise RuntimeError("Groq voice generation is unavailable for the configured model/account.")
             audio_bytes = await response.read()
-    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     try:
         handle.write(audio_bytes)
         handle.close()
