@@ -88,13 +88,13 @@ delete_profile_photo, history, search, send, send_media, reply, edit, delete, fo
 pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
 unarchive, mute, unmute, mark_read, mark_unread, join, leave, create_group,
 create_channel, add_member, remove_member, promote_admin, set_chat_title,
-set_chat_about, invite_link, list_participants, save_message, draft,
+set_chat_about, invite_link, list_participants, save_message, draft, search_media, unread_mentions, list_saved_messages,
 schedule, list_scheduled, cancel_scheduled, add_auto_reply, list_auto_replies,
 delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
 triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
-reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,
+reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,media_type,
 poll_question,poll_options,poll_option,latitude,longitude,contact_phone,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
@@ -595,8 +595,34 @@ async def run_action(obj):
                   "mark_unread", "archive", "unarchive", "add_member", "remove_member",
                   "promote_admin", "restrict_member", "unrestrict_member", "set_chat_title", "set_chat_about", "invite_link",
                   "list_participants", "list_admins", "pinned_messages", "message_link",
-                  "save_message", "draft", "create_topic", "close_topic", "reopen_topic", "delete_topic_history"):
+                  "save_message", "draft", "search_media", "unread_mentions", "list_saved_messages", "create_topic", "close_topic", "reopen_topic", "delete_topic_history"):
         entity = await resolve(target_text) if target_text and action not in ("save_message",) else None
+        if action == "search_media":
+            media_name = str(obj.get("media_type", obj.get("query", "photos"))).casefold().strip()
+            media_filters = {
+                "photo": types.InputMessagesFilterPhotos, "photos": types.InputMessagesFilterPhotos,
+                "video": types.InputMessagesFilterVideo, "videos": types.InputMessagesFilterVideo,
+                "file": types.InputMessagesFilterDocument, "files": types.InputMessagesFilterDocument,
+                "document": types.InputMessagesFilterDocument, "voice": types.InputMessagesFilterVoice,
+                "audio": types.InputMessagesFilterMusic, "music": types.InputMessagesFilterMusic,
+                "gif": types.InputMessagesFilterGif, "gifs": types.InputMessagesFilterGif,
+                "round video": types.InputMessagesFilterRoundVideo
+            }
+            filter_type = media_filters.get(media_name)
+            if not filter_type:
+                return "Media types: photos, videos, files, voice, audio, GIFs, round video."
+            rows = []
+            async for msg in account.iter_messages(entity, limit=50, filter=filter_type()):
+                rows.append(format_message(msg))
+            return "\n\n".join(rows) or f"No {media_name} messages found in {display_name(entity)}."
+        if action == "unread_mentions":
+            result = await account(functions.messages.GetUnreadMentionsRequest(
+                peer=entity, offset_id=0, add_offset=0, limit=100, max_id=0, min_id=0))
+            rows = [format_message(m) for m in getattr(result, "messages", [])]
+            return "\n\n".join(rows) or f"No unread mentions in {display_name(entity)}."
+        if action == "list_saved_messages":
+            rows = [format_message(m) async for m in account.iter_messages("me", limit=100)]
+            return "\n\n".join(rows) or "Your Saved Messages are empty."
         if action == "send":
             text_value = str(obj.get("text", "")).strip()
             if not text_value:
@@ -604,9 +630,11 @@ async def run_action(obj):
             set_pending("send", target=entity, text=text_value,
                         topic_id=int(obj.get("topic_id") or 0))
             return f"Confirm sending to {display_name(entity)}:\n\n{text_value}\n\nReply yes or no."
-        if action == "send_media":
-            set_pending("await_media", target=entity, caption=str(obj.get("text", "")))
-            return f"Send the photo, video, audio or document to send to {display_name(entity)}."
+        if action in ("send_media", "send_voice", "send_video_note", "send_gif"):
+            mode = {"send_voice":"voice", "send_video_note":"video_note", "send_gif":"gif"}.get(action, "file")
+            set_pending("await_media", target=entity, caption=str(obj.get("text", "")), media_mode=mode)
+            prompt = {"voice":"voice note", "video_note":"video note", "gif":"GIF", "file":"photo, video, audio or document"}[mode]
+            return f"Attach the {prompt} to send to {display_name(entity)}."
         if action == "send_poll":
             question = str(obj.get("poll_question", "")).strip()
             options = obj.get("poll_options") or []
@@ -1125,8 +1153,16 @@ async def execute_confirmed(item):
             channel=item["target"], top_msg_id=item["topic_id"]))
         return "Topic history deletion request completed."
     if kind == "send_media":
-        await account.send_file(item["target"], item["path"], caption=item.get("caption", ""))
-        return "Media sent."
+        mode = item.get("media_mode", "file")
+        kwargs = {"caption": item.get("caption", "")}
+        if mode == "voice":
+            kwargs["voice_note"] = True
+        elif mode == "video_note":
+            kwargs["video_note"] = True
+        elif mode == "gif":
+            kwargs["force_document"] = False
+        await account.send_file(item["target"], item["path"], **kwargs)
+        return {"voice":"Voice note sent.", "video_note":"Video note sent.", "gif":"GIF sent."}.get(mode, "Media sent.")
     if kind == "add_member":
         entity, member = item["target"], item["member"]
         if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
@@ -1381,7 +1417,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         try:
             path = await download_attachment(message, context)
             if item["kind"] == "await_media":
-                set_pending("send_media", target=item["target"], caption=item["caption"], path=path)
+                set_pending("send_media", target=item["target"], caption=item["caption"], path=path, media_mode=item.get("media_mode", "file"))
                 await message.reply_text("Media received. Confirm sending it? Reply yes or no.")
             else:
                 set_pending("set_profile_photo", path=path)
@@ -1461,7 +1497,7 @@ async def health(request):
         "groq_configured": bool(GROQ_API_KEY),
         "features": ["messaging", "contacts", "groups", "channels", "media",
                      "reactions", "profile", "sessions", "scheduling", "auto_replies",
-                     "global_group_channel_automation", "statistics", "folder_listing", "sticker_pack_listing"]
+                     "global_group_channel_automation", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending"]
     })
 
 
