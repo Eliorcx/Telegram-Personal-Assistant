@@ -2354,10 +2354,10 @@ async def web_link_start(request):
                                  headers={"Cache-Control": "no-store"})
     try:
         data = await request.json()
-        phone = re.sub(r"[\\s()-]", "", str(data.get("phone", "")))
+        phone = re.sub(r"[\s()-]", "", str(data.get("phone", "")))
     except Exception:
         return _web_json_error("Enter a valid international phone number.")
-    if not re.fullmatch(r"\\+\\d{7,16}", phone):
+    if not re.fullmatch(r"\+\d{7,16}", phone):
         return _web_json_error("Enter your phone number in international format, including + and country code.")
     async with web_login_lock:
         if web_login_client:
@@ -2394,8 +2394,8 @@ async def web_link_code(request):
         return _web_json_error("No active login request. Start again with your phone number.", 409)
     try:
         data = await request.json()
-        code = re.sub(r"\\s+", "", str(data.get("code", "")))
-        if not re.fullmatch(r"\\d{4,8}", code):
+        code = re.sub(r"\s+", "", str(data.get("code", "")))
+        if not re.fullmatch(r"\d{4,8}", code):
             return _web_json_error("Enter the numeric code Telegram sent you.")
         await web_login_client.sign_in(phone=web_login_phone, code=code,
                                        phone_code_hash=web_login_phone_code_hash)
