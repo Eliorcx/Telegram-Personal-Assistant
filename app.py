@@ -31,7 +31,7 @@ MAX_UPLOAD = 20 * 1024 * 1024
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("telegram-personal-assistant")
 account: Optional[TelegramClient] = None
-pending = None
+clear_pending()
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS automation_fires (
 CREATE TABLE IF NOT EXISTS action_log (
  id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL,
  target TEXT NOT NULL DEFAULT '', result TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_actions (
+ id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 """)
 # Safe schema upgrades for existing databases.
@@ -300,9 +303,67 @@ def admin_chat_choices(chats):
         for i, entity in enumerate(chats, 1)
     )
 
+def _pack_pending(value):
+    """Convert pending action data into JSON-safe values for restart recovery."""
+    if isinstance(value, (types.User, types.Chat, types.Channel)):
+        return {"__telegram_peer_id__": peer_key(value)}
+    if isinstance(value, dict):
+        return {str(k): _pack_pending(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_pack_pending(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise TypeError(f"Pending action contains a non-persistable value: {type(value).__name__}")
+
+
+async def _unpack_pending(value):
+    """Resolve stored Telegram peer references after the user session reconnects."""
+    if isinstance(value, dict):
+        if set(value) == {"__telegram_peer_id__"}:
+            return await account.get_entity(int(value["__telegram_peer_id__"]))
+        result = {}
+        for key, item in value.items():
+            result[key] = await _unpack_pending(item)
+        return result
+    if isinstance(value, list):
+        return [await _unpack_pending(item) for item in value]
+    return value
+
+
 def set_pending(kind, **values):
     global pending
     pending = {"kind": kind, **values}
+    try:
+        payload = json.dumps(_pack_pending(pending), ensure_ascii=False)
+        db.execute(
+            "INSERT INTO pending_actions(id,payload,updated_at) VALUES(1,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+            (payload, datetime.now(timezone.utc).isoformat())
+        )
+        db.commit()
+    except Exception:
+        log.exception("Could not persist pending action")
+        raise
+
+
+def clear_pending():
+    global pending
+    pending = None
+    db.execute("DELETE FROM pending_actions WHERE id=1")
+    db.commit()
+
+
+def load_pending():
+    global pending
+    row = db.execute("SELECT payload FROM pending_actions WHERE id=1").fetchone()
+    if not row:
+        clear_pending()
+        return
+    try:
+        pending = json.loads(row["payload"])
+    except Exception:
+        log.exception("Stored pending action was invalid; clearing it")
+        clear_pending()
 
 
 
@@ -1573,9 +1634,18 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         await message.reply_text("Unauthorized user.")
         return
 
+    if pending and account and account.is_connected() and await account.is_user_authorized():
+        try:
+            pending = await _unpack_pending(pending)
+        except Exception as exc:
+            log.exception("Could not restore pending Telegram references")
+            clear_pending()
+            await message.reply_text("The saved pending action could not be restored. It has been cleared safely. Please start that request again.")
+            return
+
     if pending and pending.get("kind") == "select_admin_chat":
         if (text_value := (message.text or "").strip()).casefold() == "cancel":
-            pending = None
+            clear_pending()
             await message.reply_text("Cancelled. Nothing was changed.")
             return
         item = pending
@@ -1593,7 +1663,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if selected is None:
             await message.reply_text("I couldn't match that choice. Reply with one of the listed numbers or an exact chat name, or say cancel.")
             return
-        pending = None
+        clear_pending()
         action = item["action"]
         if action in ("set_chat_title", "set_chat_about"):
             set_pending("await_admin_value", action=action, target=selected)
@@ -1609,21 +1679,21 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             result = await run_action(original_obj)
             await message.reply_text(str(result)[:4000])
         except Exception as exc:
-            pending = None
+            clear_pending()
             await message.reply_text(f"That action could not continue: {str(exc)[:250]}")
         return
 
     if pending and pending.get("kind") == "await_admin_value":
         value = (message.text or "").strip()
         if value.casefold() == "cancel":
-            pending = None
+            clear_pending()
             await message.reply_text("Cancelled. Nothing was changed.")
             return
         if not value:
             await message.reply_text("Please send the new value, or say cancel.")
             return
         item = pending
-        pending = None
+        clear_pending()
         if item["action"] == "set_chat_title":
             set_pending("set_chat_title", target=item["target"], title=value)
             await message.reply_text(f"Confirm changing the name of {display_name(item['target'])} to '{value}'? Reply yes or no.")
@@ -1634,7 +1704,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if pending and pending.get("kind") == "await_album":
         if (message.text or "").strip().casefold() == "cancel":
-            pending = None
+            clear_pending()
             await message.reply_text("Album cancelled.")
             return
         if (message.text or "").strip().casefold() == "done":
@@ -1642,7 +1712,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             if len(item.get("paths", [])) < 2:
                 await message.reply_text("An album needs at least two files. Attach another file or say cancel.")
                 return
-            pending = None
+            clear_pending()
             set_pending("send_album", target=item["target"], paths=item["paths"], caption=item.get("caption", ""))
             await message.reply_text(f"Confirm sending this {len(item['paths'])}-item album? Reply yes or no.")
             return
@@ -1660,13 +1730,13 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
     if pending and pending.get("kind") in ("await_media", "await_profile_photo", "await_chat_photo"):
         if not (message.photo or message.document or message.video or message.audio or message.voice):
             if (message.text or "").strip().casefold() == "cancel":
-                pending = None
+                clear_pending()
                 await message.reply_text("Cancelled. Nothing was changed.")
             else:
                 await message.reply_text("Please attach the requested media, or say cancel.")
             return
         item = pending
-        pending = None
+        clear_pending()
         path = None
         try:
             path = await download_attachment(message, context)
@@ -1680,7 +1750,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 set_pending("set_profile_photo", path=path)
                 await message.reply_text("Photo received. Confirm setting it as your Telegram profile photo? Reply yes or no.")
         except Exception as exc:
-            pending = None
+            clear_pending()
             await message.reply_text(f"Could not receive that media: {str(exc)[:200]}")
         return
 
@@ -1707,7 +1777,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if pending and text_value.casefold() in ("cancel", "no", "n"):
         item = pending
-        pending = None
+        clear_pending()
         if item.get("path"):
             try:
                 os.unlink(item["path"])
@@ -1717,7 +1787,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if pending and text_value.casefold() in ("yes", "confirm", "y"):
         item = pending
-        pending = None
+        clear_pending()
         try:
             result = await execute_confirmed(item)
             log_action(item["kind"], getattr(item.get("target"), "id", ""), result)
@@ -1743,7 +1813,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         await message.reply_text(str(result)[:4000])
     except Exception as exc:
         log.exception("Request failed")
-        pending = None
+        clear_pending()
         await message.reply_text(str(exc)[:1000])
 
 
@@ -1760,6 +1830,7 @@ async def health(request):
 
 async def main():
     global account
+    load_pending()
     if not BOT_TOKEN:
         raise RuntimeError("Set BOT_TOKEN in EthioDeploy.")
     if not (TG_API_ID and TG_API_HASH and TG_SESSION):
