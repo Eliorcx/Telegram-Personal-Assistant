@@ -1971,10 +1971,24 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if (message.text or "").strip().split()[0:1] == ["/start"]:
-        await message.reply_text(
-            "Connect your personal Telegram account securely from the website: "
-            "https://telegram-personal-assistant.ethiodeploy.app"
-        )
+        if account and account.is_connected() and await account.is_user_authorized():
+            try:
+                me = await account.get_me()
+                identity = "@" + me.username if getattr(me, "username", None) else display_name(me)
+                await message.reply_text(
+                    f"Your Telegram personal account is logged in as {identity}. "
+                    "You can continue using the assistant now."
+                )
+            except Exception:
+                await message.reply_text(
+                    "Your Telegram personal account is connected. You can continue using the assistant now."
+                )
+        else:
+            await message.reply_text(
+                "Your personal Telegram account is not connected yet. "
+                "Connect it securely from the website: "
+                "https://telegram-personal-assistant.ethiodeploy.app"
+            )
         return
 
     if pending and account and account.is_connected() and await account.is_user_authorized():
@@ -2236,7 +2250,32 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         await message.reply_text("Your personal Telegram account is not connected. Keep its session private and configure it in EthioDeploy.")
         return
     try:
-        result = await run_action(await groq_intent(text_value))
+        # Fast deterministic routes for common read-only requests. These do not
+        # wait for the language model, keeping routine chat navigation responsive.
+        normalized = re.sub(r"[^a-z0-9@+ ]+", " ", text_value.casefold())
+        normalized = " ".join(normalized.split())
+        quick_action = None
+        if normalized in ("show all chats", "show all my chats", "list all chats",
+                          "list chats", "show chats", "all chats", "my chats",
+                          "show all conversations", "list all conversations"):
+            quick_action = "list_chats"
+        elif normalized in ("show contacts", "show my contacts", "list contacts",
+                            "my contacts", "saved contacts"):
+            quick_action = "list_contacts"
+        elif normalized in ("recent chats", "show recent chats", "recent conversations",
+                            "show recent conversations", "recently messaged"):
+            quick_action = "recent_chats"
+        elif normalized in ("show groups", "list groups", "my groups"):
+            quick_action = "list_groups"
+        elif normalized in ("show channels", "list channels", "my channels"):
+            quick_action = "list_channels"
+        elif normalized in ("show private chats", "list private chats", "private chats"):
+            quick_action = "list_private"
+
+        if quick_action:
+            result = await run_action({"action": quick_action})
+        else:
+            result = await run_action(await groq_intent(text_value))
         await message.reply_text(str(result)[:4000])
     except Exception as exc:
         log.exception("Request failed")
@@ -2286,6 +2325,25 @@ $('submitCode').onclick=async()=>{const code=$('code').value.trim();if(!code){$(
 $('submitPassword').onclick=async()=>{const password=$('password').value;if(!password){$('status').textContent='Enter your two-step verification password.';return}busy('submitPassword',true);$('status').textContent='Completing Telegram sign-in…';try{const d=await api('/api/link/password',{password});$('password').value='';show('phone',d.message||'Telegram account connected successfully.')}catch(e){$('password').value='';$('status').textContent=e.message}finally{busy('submitPassword',false)}};
 async function reset(){try{await api('/api/link/cancel',{})}catch(e){}$('code').value='';$('password').value='';show('phone','Login cancelled. You can start again.')}
 $('backCode').onclick=reset;$('backPassword').onclick=reset;
+async function refreshConnectionStatus(){
+  try{
+    const r=await fetch('/api/link/status',{cache:'no-store',headers:{'Accept':'application/json'}});
+    if(!r.ok)return;
+    const d=await r.json();
+    if(d.status==='connected'){
+      show('connected',d.message||'Telegram account connected. Your assistant is ready.');
+    }else if(d.status==='password_required'){
+      show('password',d.message);
+    }else if(d.status==='code_required'){
+      show('code',d.message||'Enter the Telegram login code.');
+    }else if(d.status==='idle' && $('status').textContent==='Ready to connect.'){
+      show('phone','No Telegram account is connected yet. Sign in to connect your assistant.');
+    }
+  }catch(e){}
+}
+refreshConnectionStatus();
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshConnectionStatus()});
+setInterval(refreshConnectionStatus,10000);
 </script></body></html>""", content_type="text/html")
 
 
