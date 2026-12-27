@@ -31,7 +31,7 @@ MAX_UPLOAD = 20 * 1024 * 1024
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("telegram-personal-assistant")
 account: Optional[TelegramClient] = None
-clear_pending()
+pending = None
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
