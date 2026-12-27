@@ -2370,12 +2370,16 @@ async def web_link_start(request):
                 503
             )
         except Exception as exc:
-            log.warning("Website Telegram code request failed (%s).", type(exc).__name__)
+            # Log the actual Telethon failure safely so HTTP 502s can be diagnosed.
+            # Redact the submitted phone number and never log login codes or passwords.
+            detail = str(exc).replace(phone, "[redacted phone]")[:300]
+            log.error("Website Telegram code request failed (%s): %s",
+                      type(exc).__name__, detail or "No additional error detail.")
             try:
                 await client.disconnect()
             except Exception:
                 pass
-            return _web_json_error("Telegram could not send a login code right now. Check the phone number and deployment logs, then try again.", 502)
+            return _web_json_error("Telegram could not send a login code right now. Check the deployment logs for the diagnostic error, then try again.", 502)
 
 
 async def web_link_code(request):
