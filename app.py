@@ -780,8 +780,6 @@ async def inbound_auto_reply(event):
             scope = str(rule["peer"] or "").casefold()
             if scope and scope not in (peer.casefold(), username, "@" + username):
                 continue
-            if rule["first_only"] and seen:
-                continue
             try:
                 cond = json.loads(rule["conditions_json"] or "{}")
             except (TypeError, json.JSONDecodeError):
@@ -793,6 +791,12 @@ async def inbound_auto_reply(event):
             number_ok = not cond.get("require_number") or bool(re.search(r"(?<!\\w)\\d+(?!\\w)", body))
             if not (any_ok and all_ok and number_ok):
                 continue
+            if rule["first_only"]:
+                already_replied = db.execute(
+                    "SELECT 1 FROM automation_fires WHERE rule_id=? AND message_key LIKE ? LIMIT 1",
+                    (rule["id"], peer + ":%")).fetchone()
+                if already_replied:
+                    continue
             message_key = f"{peer}:{event.id}"
             cur = db.execute("INSERT OR IGNORE INTO automation_fires(rule_id,message_key,fired_at) VALUES(?,?,?)",
                              (rule["id"], message_key, datetime.now(timezone.utc).isoformat()))
