@@ -9,8 +9,8 @@ from telethon.sessions import StringSession
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_TELEGRAM_ID", "6939310373"))
-XAI_API_KEY = os.getenv("XAI_API_KEY", "")
-XAI_MODEL = os.getenv("XAI_MODEL", "grok-3-mini")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 TG_API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
 TG_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 TG_SESSION = os.getenv("TELEGRAM_SESSION", "")
@@ -34,20 +34,20 @@ Return JSON only."""
 
 
 async def grok(text):
-    if not XAI_API_KEY:
-        raise RuntimeError("Grok is not configured. Add XAI_API_KEY in hosting environment.")
-    body = {"model": XAI_MODEL, "temperature": 0,
+    if not GROQ_API_KEY:
+        raise RuntimeError("Groq is not configured. Add GROQ_API_KEY in hosting environment.")
+    body = {"model": GROQ_MODEL, "temperature": 0,
             "messages": [{"role":"system","content":INSTRUCTIONS},
                          {"role":"user","content":text}]}
     timeout = aiohttp.ClientTimeout(total=40)
     async with aiohttp.ClientSession(timeout=timeout) as s:
-        async with s.post("https://api.x.ai/v1/chat/completions",
-            headers={"Authorization":"Bearer "+XAI_API_KEY},
+        async with s.post("https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization":"Bearer "+GROQ_API_KEY},
             json=body) as r:
             data = await r.json()
             if r.status >= 400:
-                log.error("Grok API error %s: %s", r.status, data)
-                raise RuntimeError("Grok could not understand that request right now.")
+                log.error("Groq API error %s: %s", r.status, data)
+                raise RuntimeError("Groq could not understand that request right now.")
             return json.loads(data["choices"][0]["message"]["content"])
 
 
@@ -166,6 +166,7 @@ async def confirm(text):
 
 
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global pending
     if not update.effective_user or update.effective_user.id != OWNER_ID:
         await update.effective_message.reply_text("Unauthorized user.")
         return
