@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import os
 import re
+import random
 import sqlite3
 import tempfile
 from datetime import datetime, timezone
@@ -39,6 +40,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("telegram-personal-assistant")
 account: Optional[TelegramClient] = None
 pending = None
+last_group_scan = []
 login_task = None
 web_login_task = None
 web_login_state = {"status": "idle", "message": ""}
@@ -278,7 +280,9 @@ async def find_message(entity, obj, require_out=False):
 
 
 async def list_dialogs(action):
+    global last_group_scan
     rows = []
+    scanned_groups = []
     async for dialog in account.iter_dialogs():
         entity = dialog.entity
         is_group = bool(getattr(entity, "megagroup", False) or entity.__class__.__name__ == "Chat")
@@ -286,6 +290,8 @@ async def list_dialogs(action):
         is_private = not is_group and not is_channel
         if action == "list_groups" and not is_group:
             continue
+        if action == "list_groups":
+            scanned_groups.append(entity)
         if action == "list_channels" and not is_channel:
             continue
         if action == "list_private" and not is_private:
@@ -294,6 +300,8 @@ async def list_dialogs(action):
         rows.append(f"{display_name(entity)}" +
                     (f" | @{username}" if username else "") +
                     f" | ID: {entity.id}")
+    if action == "list_groups":
+        last_group_scan = scanned_groups
     return "\n\n".join(rows) if rows else "No matching conversations found."
 
 
@@ -2344,6 +2352,17 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         normalized = re.sub(r"[^a-z0-9@+ ]+", " ", text_value.casefold())
         normalized = " ".join(normalized.split())
         quick_action = None
+        if normalized in ("randomly select one", "random select one", "pick one randomly", "choose one randomly"):
+            if last_group_scan:
+                chosen = random.choice(last_group_scan)
+                await message.reply_text(
+                    f"Randomly selected group:\n\n{display_name(chosen)}" +
+                    (f" | @{chosen.username}" if getattr(chosen, "username", None) else "") +
+                    f" | ID: {chosen.id}"
+                )
+                return
+            await message.reply_text("I don't have a recent group scan to choose from. Say 'scan all my groups' first.")
+            return
         if normalized in ("show all chats", "show all my chats", "list all chats",
                           "list chats", "show chats", "all chats", "my chats",
                           "show all conversations", "list all conversations"):
@@ -2567,92 +2586,3 @@ async def web_link_password(request):
         await _complete_web_login(web_login_client)
         return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
     except Exception as exc:
-        log.warning("Website Telegram password verification failed (%s).", type(exc).__name__)
-        return _web_json_error("Telegram did not accept that password. Check it and try again.", 400)
-
-
-async def web_link_cancel(request):
-    global web_login_client, web_login_phone, web_login_phone_code_hash
-    if web_login_client:
-        try:
-            await web_login_client.disconnect()
-        except Exception:
-            pass
-    web_login_client = None
-    web_login_phone = ""
-    web_login_phone_code_hash = ""
-    return web.json_response({"status": "cancelled", "message": "Login cancelled."},
-                             headers={"Cache-Control": "no-store"})
-
-
-async def web_link_status(request):
-    if account and account.is_connected() and await account.is_user_authorized():
-        me = await account.get_me()
-        return web.json_response({"status": "connected", "message": "Connected as " + display_name(me) + "."},
-                                 headers={"Cache-Control": "no-store"})
-    return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
-
-
-async def health(request):
-    return web.json_response({
-        "ok": True,
-        "personal_account_connected": bool(account and account.is_connected()),
-        "groq_configured": bool(GROQ_API_KEY),
-        "features": ["messaging", "contacts", "groups", "channels", "media",
-                     "reactions", "profile", "sessions", "scheduling", "auto_replies",
-                     "global_group_channel_automation", "private_english_translation", "image_understanding", "voice_reply_generation", "recurring_scheduling", "scheduled_message_editing", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log", "poll_management", "album_sending", "sticker_sending", "join_request_management", "chat_photo_management", "default_permissions", "privacy_exceptions", "discussion_group_management", "allowed_reactions", "prehistory_visibility", "draft_management"]
-    })
-
-
-async def main():
-    global account
-    load_pending()
-    if not BOT_TOKEN:
-        raise RuntimeError("Set BOT_TOKEN in EthioDeploy.")
-    stored_session = TG_SESSION or load_linked_session()
-    if not (TG_API_ID and TG_API_HASH and stored_session):
-        log.info("Personal Telegram account is not linked yet. The owner can send /start to begin QR linking.")
-    else:
-        account = TelegramClient(StringSession(stored_session), TG_API_ID, TG_API_HASH)
-        await account.connect()
-        if await account.is_user_authorized():
-            account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
-            account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
-            log.info("Personal Telegram account connected.")
-        else:
-            await account.disconnect()
-            account = None
-            log.error("Telegram session is not authorized; account actions are disabled.")
-    bot = Application.builder().token(BOT_TOKEN).build()
-    # No slash-command menu: owner uses ordinary natural-language messages.
-    bot.add_handler(MessageHandler(filters.ALL, handle_owner_message))
-    server = web.Application()
-    server.router.add_get("/", web_link_page)
-    server.router.add_get("/health", health)
-    server.router.add_post("/api/link/start", web_link_start)
-    server.router.add_post("/api/link/code", web_link_code)
-    server.router.add_post("/api/link/password", web_link_password)
-    server.router.add_post("/api/link/cancel", web_link_cancel)
-    server.router.add_get("/api/link/status", web_link_status)
-    runner = web.AppRunner(server)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    await bot.initialize()
-    await bot.start()
-    await bot.updater.start_polling()
-    scheduler = asyncio.create_task(process_scheduled())
-    log.info("Telegram personal assistant is running.")
-    try:
-        await asyncio.Event().wait()
-    finally:
-        scheduler.cancel()
-        await bot.updater.stop()
-        await bot.stop()
-        await bot.shutdown()
-        await runner.cleanup()
-        if account:
-            await account.disconnect()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
