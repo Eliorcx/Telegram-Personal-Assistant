@@ -306,7 +306,7 @@ async def list_dialogs(action):
 
 
 
-async def begin_message_picker(action, target_text=""):
+async def begin_message_picker(action, target_text="", offset=0):
     """Start a numbered chat -> message selection flow for reply/edit/delete."""
     if target_text:
         chats = [await resolve(target_text)]
@@ -329,16 +329,18 @@ async def begin_message_picker(action, target_text=""):
                     chats.append(entity)
     if not chats:
         return "I couldn't find any eligible chats for that action."
-    set_pending("select_message_chat", operation=action, candidates=chats)
+    page = chats[int(offset):int(offset) + 30]
+    set_pending("select_message_chat", operation=action, candidates=page,
+                next_offset=int(offset) + len(page), has_more=(int(offset) + len(page) < len(chats)))
     rows = []
-    for i, entity in enumerate(chats, 1):
+    for i, entity in enumerate(page, 1):
         kind = ("Channel" if getattr(entity, "broadcast", False) else
                 "Group" if is_group_or_channel(entity) else "Private chat")
         rows.append(f"{i}. {display_name(entity)} — {kind}" +
                     (f" | @{entity.username}" if getattr(entity, "username", None) else ""))
     return ("Choose the chat first. I'll then show its eligible messages with numbers.\n\n" +
             "\n\n".join(rows) +
-            "\n\nReply with a number or exact chat name. Say cancel to stop.")
+            ("\n\nReply with a number or exact chat name. Type more for additional chats." if int(offset) + len(page) < len(chats) else "\n\nReply with a number or exact chat name. Say cancel to stop."))
 
 
 async def show_message_choices(operation, entity, offset_id=0):
@@ -2170,16 +2172,19 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await message.reply_text("Cancelled. Nothing was changed.")
             return
         item = pending
-        if item.get("kind") == "select_message_item" and choice.casefold() in ("more", "older", "next"):
+        if item.get("kind") in ("select_message_item", "select_message_chat") and choice.casefold() in ("more", "older", "next"):
             if not item.get("has_more"):
-                await message.reply_text("There are no older messages in this chat.")
+                await message.reply_text("There are no more results.")
                 return
             try:
-                result = await show_message_choices(item["operation"], item["target"],
-                                                     offset_id=item.get("next_offset_id", 0))
+                if item.get("kind") == "select_message_chat":
+                    result = await begin_message_picker(item["operation"], offset=item.get("next_offset", 0))
+                else:
+                    result = await show_message_choices(item["operation"], item["target"],
+                                                       offset_id=item.get("next_offset_id", 0))
             except Exception as exc:
                 clear_pending()
-                result = f"Couldn't load older messages: {str(exc)[:180]}"
+                result = f"Couldn't load more results: {str(exc)[:180]}"
             await message.reply_text(str(result)[:4000])
             return
         candidates = item.get("candidates", [])
