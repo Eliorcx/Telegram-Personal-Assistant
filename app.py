@@ -306,6 +306,95 @@ async def list_dialogs(action):
 
 
 
+async def begin_message_picker(action, target_text=""):
+    """Start a numbered chat -> message selection flow for reply/edit/delete."""
+    if target_text:
+        chats = [await resolve(target_text)]
+    else:
+        chats = []
+        async for dialog in account.iter_dialogs():
+            entity = dialog.entity
+            if is_group_or_channel(entity):
+                chats.append(entity)
+                continue
+            if isinstance(entity, types.User) and not getattr(entity, "bot", False):
+                # Include private conversations where this account has sent at
+                # least one message, not merely every saved contact.
+                sent = False
+                async for old_message in account.iter_messages(entity, limit=30):
+                    if old_message.out:
+                        sent = True
+                        break
+                if sent:
+                    chats.append(entity)
+    if not chats:
+        return "I couldn't find any eligible chats for that action."
+    set_pending("select_message_chat", operation=action, candidates=chats)
+    rows = []
+    for i, entity in enumerate(chats, 1):
+        kind = ("Channel" if getattr(entity, "broadcast", False) else
+                "Group" if is_group_or_channel(entity) else "Private chat")
+        rows.append(f"{i}. {display_name(entity)} — {kind}" +
+                    (f" | @{entity.username}" if getattr(entity, "username", None) else ""))
+    return ("Choose the chat first. I'll then show its eligible messages with numbers.\n\n" +
+            "\n\n".join(rows) +
+            "\n\nReply with a number or exact chat name. Say cancel to stop.")
+
+
+async def show_message_choices(operation, entity):
+    """List eligible messages and retain only stable message IDs in pending state."""
+    if operation == "edit" and getattr(entity, "broadcast", False):
+        if not has_admin_right(entity, "edit_messages"):
+            return "Your account does not have permission to edit channel posts in this channel."
+    candidates = []
+    async for msg in account.iter_messages(entity, limit=100):
+        if operation == "edit" and not msg.out:
+            continue
+        body = (msg.raw_text or ("[media]" if msg.media else "[empty message]")).replace("\n", " ")
+        if len(body) > 180:
+            body = body[:177] + "..."
+        direction = "You" if msg.out else "Other person"
+        candidates.append({"id": int(msg.id), "preview": body, "direction": direction,
+                           "date": msg.date.strftime("%Y-%m-%d %H:%M")})
+    if not candidates:
+        return ("No messages sent by your account were found in that chat." if operation == "edit"
+                else "No messages were found in that chat.")
+    set_pending("select_message_item", operation=operation, target=entity,
+                candidates=candidates)
+    rows = [f"{i}. [{m['date']}] {m['direction']} — {m['preview']} (ID {m['id']})"
+            for i, m in enumerate(candidates, 1)]
+    return ("Choose the message by number:\n\n" + "\n\n".join(rows) +
+            "\n\nReply with a number. Say cancel to stop.")
+
+
+async def choose_message_item(operation, entity, candidate):
+    msg = await account.get_messages(entity, ids=int(candidate["id"]))
+    if not msg:
+        clear_pending()
+        return "That message is no longer available. Please start again."
+    if operation == "edit":
+        if not msg.out:
+            clear_pending()
+            return "I can only edit messages sent by your account. Please choose another message."
+        if getattr(entity, "broadcast", False) and not has_admin_right(entity, "edit_messages"):
+            clear_pending()
+            return "Your account no longer has permission to edit posts in this channel."
+        set_pending("await_selected_edit_text", target=entity, message_id=int(msg.id))
+        return "What should the edited message say?"
+    if operation == "delete":
+        set_pending("delete", target=entity, message_id=int(msg.id))
+        return "Confirm deleting this selected message? Reply yes or no."
+    sender = await msg.get_sender()
+    sender_name = display_name(sender) if sender else "the sender"
+    set_pending("reply_options", target=entity, message_id=int(msg.id), text="",
+                topic_id=0, reply_mode="", mention_sender=None, quote_original=None,
+                source_message_text=str(getattr(msg, "message", "") or ""),
+                sender_id=int(getattr(msg, "sender_id", 0) or 0),
+                sender_name=sender_name, step="reply_text")
+    return "What would you like me to reply to that message?"
+
+
+
 def is_group_or_channel(entity):
     return bool(getattr(entity, "broadcast", False) or
                 getattr(entity, "megagroup", False) or
@@ -568,6 +657,8 @@ async def extended_execute_confirmed(item):
 async def run_action(obj):
     action = str(obj.get("action", ""))
     target_text = obj.get("target", "")
+    if action in ("reply", "edit", "delete"):
+        return await begin_message_picker(action, target_text)
     if action == "chat":
         return obj.get("reply", "Hello boss, how can I help you?")
     if action == "clarify":
@@ -2071,6 +2162,66 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await message.reply_text("The saved pending action could not be restored. It has been cleared safely. Please start that request again.")
             return
 
+    if pending and pending.get("kind") in ("select_message_chat", "select_message_item"):
+        choice = (message.text or "").strip()
+        if choice.casefold() in ("cancel", "stop"):
+            clear_pending()
+            await message.reply_text("Cancelled. Nothing was changed.")
+            return
+        item = pending
+        candidates = item.get("candidates", [])
+        selected = None
+        if choice.isdigit() and 1 <= int(choice) <= len(candidates):
+            selected = candidates[int(choice) - 1]
+        else:
+            matches = []
+            for candidate in candidates:
+                if item["kind"] == "select_message_chat":
+                    label = display_name(candidate)
+                    username = getattr(candidate, "username", None)
+                    if choice.casefold() == label.casefold() or (username and choice.casefold() == "@" + username.casefold()):
+                        matches.append(candidate)
+                elif choice.casefold() == str(candidate.get("preview", "")).casefold():
+                    matches.append(candidate)
+            if len(matches) == 1:
+                selected = matches[0]
+        if selected is None:
+            await message.reply_text("I couldn't match that selection. Reply with one of the listed numbers, or say cancel.")
+            return
+        operation = item["operation"]
+        if item["kind"] == "select_message_chat":
+            clear_pending()
+            try:
+                result = await show_message_choices(operation, selected)
+            except Exception as exc:
+                clear_pending()
+                result = f"Couldn't load messages from that chat: {str(exc)[:180]}"
+            await message.reply_text(str(result)[:4000])
+            return
+        clear_pending()
+        try:
+            result = await choose_message_item(operation, item["target"], selected)
+        except Exception as exc:
+            clear_pending()
+            result = f"Couldn't continue with that message: {str(exc)[:180]}"
+        await message.reply_text(str(result)[:4000])
+        return
+
+    if pending and pending.get("kind") == "await_selected_edit_text":
+        value = (message.text or message.caption or "").strip()
+        if value.casefold() == "cancel":
+            clear_pending()
+            await message.reply_text("Edit cancelled. Nothing was changed.")
+            return
+        if not value:
+            await message.reply_text("Send the replacement message text, or say cancel.")
+            return
+        item = dict(pending)
+        clear_pending()
+        set_pending("edit", target=item["target"], message_id=item["message_id"], text=value)
+        await message.reply_text("Confirm editing your selected message? Reply yes or no.")
+        return
+
     if pending and pending.get("kind") == "reply_options":
         answer = (message.text or "").strip().casefold()
         if answer in ("cancel", "stop"):
@@ -2078,6 +2229,16 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await message.reply_text("Cancelled. Nothing was sent.")
             return
         item = dict(pending)
+        if item.get("step") == "reply_text":
+            value = (message.text or message.caption or "").strip()
+            if not value:
+                await message.reply_text("Please send the reply text, or say cancel.")
+                return
+            item["text"] = value
+            item["step"] = "mode"
+            set_pending("reply_options", **{k:v for k,v in item.items() if k != "kind"})
+            await message.reply_text("Should I reply directly to the original message, or send a new standalone message? Reply 'directly' or 'new'.")
+            return
         step = item.get("step", "mode" if not item.get("reply_mode") else
                         "mention" if item.get("mention_sender") is None else
                         "quote" if item.get("quote_original") is None else "confirm")
@@ -2390,6 +2551,11 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
         # Fast deterministic routes for common account actions. These avoid
         # a round-trip to Groq for simple, unambiguous requests.
+        if normalized in ("reply", "reply to a message", "edit", "edit message", "delete", "delete message"):
+            operation = "reply" if normalized.startswith("reply") else "edit" if normalized.startswith("edit") else "delete"
+            result = await begin_message_picker(operation)
+            await message.reply_text(str(result)[:4000])
+            return
         if normalized in ("unblock", "unblock user", "unblock someone"):
             result = await run_action({"action": "unblock_user"})
             await message.reply_text(str(result)[:4000])
