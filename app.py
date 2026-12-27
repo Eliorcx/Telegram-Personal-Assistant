@@ -27,8 +27,8 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
 GROQ_TTS_MODEL = os.getenv("GROQ_TTS_MODEL", "canopylabs/orpheus-v1-english")
-TG_API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
-TG_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
+TG_API_ID = int(os.getenv("TELEGRAM_API_ID") or os.getenv("API_ID") or "0")
+TG_API_HASH = os.getenv("TELEGRAM_API_HASH") or os.getenv("API_HASH", "")
 TG_SESSION = os.getenv("TELEGRAM_SESSION", "")
 PORT = int(os.getenv("PORT", "3000"))
 DB_PATH = os.getenv("ASSISTANT_DB", "assistant.sqlite3")
@@ -1921,7 +1921,7 @@ async def _finish_qr_login(client, qr_login, message):
 async def begin_qr_account_link(message):
     global login_task
     if not (TG_API_ID and TG_API_HASH):
-        await message.reply_text("Account linking is not configured yet. Add TELEGRAM_API_ID and TELEGRAM_API_HASH in EthioDeploy.")
+        await message.reply_text("Account linking is not configured yet. Add API_ID and API_HASH (or TELEGRAM_API_ID and TELEGRAM_API_HASH) in EthioDeploy.")
         return
     if login_task and not login_task.done():
         await message.reply_text("A Telegram account-linking request is already waiting for approval. Finish it or wait for it to expire.")
