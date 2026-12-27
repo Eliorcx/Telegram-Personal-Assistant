@@ -851,24 +851,35 @@ async def run_action(obj):
 
     if action == "unblock_user" and not str(target_text or "").strip():
         blocked_result = await account(functions.contacts.GetBlockedRequest(offset=0, limit=100))
-        blocked_users = {u.id: u for u in getattr(blocked_result, "users", [])}
+        blocked_users = {
+            int(u.id): u for u in (getattr(blocked_result, "users", []) or [])
+            if isinstance(u, types.User) and getattr(u, "id", None)
+        }
         blocked = []
-        for row in getattr(blocked_result, "blocked", []):
-            user_id = getattr(getattr(row, "peer", None), "user_id", None)
-            if user_id and user_id in blocked_users:
-                blocked.append(blocked_users[user_id])
+        for row in getattr(blocked_result, "blocked", []) or []:
+            peer = getattr(row, "peer", None)
+            user_id = getattr(peer, "user_id", None)
+            user = blocked_users.get(int(user_id)) if user_id else None
+            if user is not None and not getattr(user, "deleted", False):
+                blocked.append(user)
         if not blocked:
             return "You have no blocked users in the list Telegram returned."
         last_block = db.execute(
             "SELECT target FROM action_log WHERE action='block_user' AND result LIKE 'User blocked%' AND target<>'' ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        previous = next((u for u in blocked if last_block and str(u.id) == str(last_block["target"])), None)
+        previous = next(
+            (u for u in blocked if last_block and str(u.id) == str(last_block["target"])),
+            None
+        )
         if previous:
-            set_pending("unblock_user", target=previous)
+            set_pending("unblock_user", target_user_id=int(previous.id),
+                        target_label=display_name(previous))
             return f"Would you like me to unblock {display_name(previous)}? Reply yes or no."
         if len(blocked) == 1:
-            set_pending("unblock_user", target=blocked[0])
-            return f"Would you like me to unblock {display_name(blocked[0])}? Reply yes or no."
+            user = blocked[0]
+            set_pending("unblock_user", target_user_id=int(user.id),
+                        target_label=display_name(user))
+            return f"Would you like me to unblock {display_name(user)}? Reply yes or no."
         set_pending("select_unblock_user", candidates=blocked)
         return "Who would you like to unblock? Reply with a number or exact name:\n\n" + "\n\n".join(
             f"{i}. {display_name(u)} | ID: {u.id}" for i, u in enumerate(blocked, 1)
@@ -1487,8 +1498,19 @@ async def execute_confirmed(item):
         await account(functions.contacts.BlockRequest(item["target"]))
         return "User blocked."
     if kind == "unblock_user":
-        await account(functions.contacts.UnblockRequest(item["target"]))
-        return "User unblocked."
+        user_id = item.get("target_user_id")
+        if not user_id:
+            # Backward compatibility for a pending action created by an older version.
+            old_target = item.get("target")
+            user_id = getattr(old_target, "id", None)
+        if not user_id:
+            raise ValueError("No valid Telegram user was selected. Nothing was unblocked.")
+        user = await account.get_entity(int(user_id))
+        if not isinstance(user, types.User) or not getattr(user, "id", None):
+            raise ValueError("Telegram could not resolve the selected blocked user. Nothing was unblocked.")
+        input_user = await account.get_input_entity(user)
+        await account(functions.contacts.UnblockRequest(id=input_user))
+        return f"User unblocked: {display_name(user)}."
     if kind == "join":
         await account(functions.channels.JoinChannelRequest(item["target"]))
         return "Join request completed."
@@ -2112,7 +2134,11 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await message.reply_text("I couldn't identify that blocked user. Reply with a listed number or exact name, or say cancel.")
             return
         clear_pending()
-        set_pending("unblock_user", target=selected)
+        if not isinstance(selected, types.User) or not getattr(selected, "id", None):
+            await message.reply_text("I couldn't resolve that blocked account to a valid Telegram user. Nothing was changed.")
+            return
+        set_pending("unblock_user", target_user_id=int(selected.id),
+                    target_label=display_name(selected))
         await message.reply_text(f"Would you like me to unblock {display_name(selected)}? Reply yes or no.")
         return
 
