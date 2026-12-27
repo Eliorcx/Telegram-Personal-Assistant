@@ -187,13 +187,13 @@ async def resolve(target):
         raise ValueError("Which person or chat do you mean?")
     # Public t.me links resolve as usernames. Private invite links are not
     # silently joined as a side effect of looking up an automation target.
-    link = re.match(r"^(?:https?://)?(?:www\\.)?t\\.me/([^/?#]+)", target, re.IGNORECASE)
+    link = re.match(r"^(?:https?://)?(?:www\.)?t\.me/([^/?#]+)", target, re.IGNORECASE)
     if link:
         slug = link.group(1)
         if slug.startswith("+") or slug.casefold().startswith("joinchat"):
             raise ValueError("That is a private invite link. Join it yourself first, then select the joined chat by name.")
         target = "@" + slug.lstrip("@")
-    if target.startswith("@") or re.fullmatch(r"\\+?\\d{7,16}", target):
+    if target.startswith("@") or re.fullmatch(r"\+?\d{7,16}", target):
         try:
             return await account.get_entity(target)
         except Exception:
