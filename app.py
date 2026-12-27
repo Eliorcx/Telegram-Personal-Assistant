@@ -14,30 +14,7 @@ from telegram import Update
 from telegram.ext import Application, MessageHandler, ContextTypes, filters
 from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
-from telethon.tl.functions.contacts import (
-    ImportContactsRequest, DeleteContactsRequest, BlockRequest, UnblockRequest,
-    EditContactRequest
-)
-from telethon.tl.functions.account import (
-    UpdateProfileRequest, UpdateUsernameRequest, GetAuthorizationsRequest,
-    ResetAuthorizationRequest
-)
-from telethon.tl.functions.messages import (
-    UpdatePinnedMessageRequest, SendReactionRequest, ExportChatInviteRequest,
-    EditChatTitleRequest, AddChatUserRequest, DeleteChatUserRequest,
-    CreateChatRequest, CreateChannelRequest, EditChatAboutRequest,
-    EditExportedChatInviteRequest, SaveDraftRequest, GetDialogFiltersRequest
-)
-from telethon.tl.functions.channels import (
-    InviteToChannelRequest, EditAdminRequest, EditBannedRequest,
-    EditTitleRequest, EditAboutRequest, JoinChannelRequest,
-    LeaveChannelRequest
-)
-from telethon.tl.types import (
-    InputPhoneContact, ChatAdminRights, ChatBannedRights, ReactionEmoji,
-    InputPeerNotifySettings, InputPrivacyKeyStatusTimestamp,
-    InputPrivacyValueAllowAll, InputPrivacyValueDisallowAll
-)
+from telethon.tl import functions, types
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_TELEGRAM_ID", "6939310373"))
@@ -332,7 +309,7 @@ async def run_action(obj):
         messages = await account.get_messages(entity, search=query, limit=40)
         return "\n\n".join(format_message(m) for m in messages) or "No matching messages."
     if action == "list_sessions":
-        result = await account(GetAuthorizationsRequest())
+        result = await account(functions.account.GetAuthorizationsRequest())
         rows = []
         for item in result.authorizations:
             rows.append(f"Device: {item.device_model or 'Unknown'} | Platform: {item.platform or 'Unknown'} | Current: {'yes' if item.current else 'no'} | Hash: {item.hash} | Active: {item.date_active}")
@@ -462,7 +439,7 @@ async def run_action(obj):
             set_pending("set_chat_about", target=entity, about=about)
             return f"Confirm updating the description of {display_name(entity)}? Reply yes or no."
         if action == "invite_link":
-            result = await account(ExportChatInviteRequest(entity))
+            result = await account(functions.messages.ExportChatInviteRequest(entity))
             return f"Invite link: {result.link}"
         if action == "list_participants":
             rows = []
@@ -478,7 +455,7 @@ async def run_action(obj):
             return f"Confirm saving this to Saved Messages?\n\n{text_value}\n\nReply yes or no."
         if action == "draft":
             text_value = str(obj.get("text", "")).strip()
-            await account(SaveDraftRequest(peer=entity, message=text_value, no_webpage=True))
+            await account(functions.messages.SaveDraftRequest(peer=entity, message=text_value, no_webpage=True))
             return f"Draft saved for {display_name(entity)}."
     if action in ("create_group", "create_channel"):
         title = str(obj.get("group_title", obj.get("channel_title", obj.get("text", "")))).strip()
@@ -582,20 +559,20 @@ async def execute_confirmed(item):
         await account.forward_messages(item["target"], item["message_id"], item["source"])
         return "Message forwarded."
     if kind == "join":
-        await account(JoinChannelRequest(item["target"]))
+        await account(functions.channels.JoinChannelRequest(item["target"]))
         return "Join request completed."
     if kind == "leave":
         entity = item["target"]
         if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
-            await account(LeaveChannelRequest(entity))
+            await account(functions.channels.LeaveChannelRequest(entity))
         else:
             await account.delete_dialog(entity)
         return "You left the selected conversation."
     if kind == "block_user":
-        await account(BlockRequest(item["target"]))
+        await account(functions.contacts.BlockRequest(item["target"]))
         return "User blocked."
     if kind == "unblock_user":
-        await account(UnblockRequest(item["target"]))
+        await account(functions.contacts.UnblockRequest(item["target"]))
         return "User unblocked."
     if kind == "pin_message":
         await account.pin_message(item["target"], item["message_id"])
@@ -604,26 +581,26 @@ async def execute_confirmed(item):
         await account.unpin_message(item["target"], item["message_id"])
         return "Message unpinned where Telegram permits."
     if kind in ("set_reaction", "clear_reaction"):
-        reactions = [ReactionEmoji(emoticon=item["reaction"])] if kind == "set_reaction" else []
-        await account(SendReactionRequest(peer=item["target"], msg_id=item["message_id"], reaction=reactions))
+        reactions = [types.ReactionEmoji(emoticon=item["reaction"])] if kind == "set_reaction" else []
+        await account(functions.messages.SendReactionRequest(peer=item["target"], msg_id=item["message_id"], reaction=reactions))
         return "Reaction updated."
     if kind == "mute":
-        await account.update_notify_settings(item["target"], InputPeerNotifySettings(mute_until=item["mute_until"]))
+        await account(functions.account.UpdateNotifySettingsRequest(peer=item["target"], settings=types.InputPeerNotifySettings(mute_until=item["mute_until"])))
         return "Chat muted."
     if kind == "unmute":
-        await account.update_notify_settings(item["target"], InputPeerNotifySettings(mute_until=0))
+        await account(functions.account.UpdateNotifySettingsRequest(peer=item["target"], settings=types.InputPeerNotifySettings(mute_until=0)))
         return "Chat unmuted."
     if kind == "set_profile":
         me = await account.get_me()
         full = await account(functions.users.GetFullUserRequest(me))
-        await account(UpdateProfileRequest(
+        await account(functions.account.UpdateProfileRequest(
             first_name=item["first_name"] or me.first_name or "",
             last_name=item["last_name"] if item["last_name"] else (me.last_name or ""),
             about=item["about"] if item["about"] else (getattr(full.full_user, "about", "") or "")
         ))
         return "Profile updated."
     if kind == "set_username":
-        await account(UpdateUsernameRequest(item["username"]))
+        await account(functions.account.UpdateUsernameRequest(item["username"]))
         return "Username updated."
     if kind == "delete_profile_photo":
         photos = await account.get_profile_photos("me", limit=1)
@@ -635,18 +612,18 @@ async def execute_confirmed(item):
         await account(functions.photos.UploadProfilePhotoRequest(file=await account.upload_file(path)))
         return "Profile photo updated."
     if kind == "revoke_session":
-        await account(ResetAuthorizationRequest(hash=item["session_hash"]))
+        await account(functions.account.ResetAuthorizationRequest(hash=item["session_hash"]))
         return "Session termination request completed."
     if kind == "save_contact":
-        request = InputPhoneContact(client_id=0, phone=item["phone"],
+        request = types.InputPhoneContact(client_id=0, phone=item["phone"],
                                     first_name=item["first_name"], last_name=item["last_name"])
-        result = await account(ImportContactsRequest([request]))
+        result = await account(functions.contacts.ImportContactsRequest([request]))
         return "Contact saved." if result.users else "Telegram did not add that number."
     if kind == "delete_contact":
-        await account(DeleteContactsRequest(id=[item["target"]]))
+        await account(functions.contacts.DeleteContactsRequest(id=[item["target"]]))
         return "Contact removed."
     if kind == "rename_contact":
-        await account(EditContactRequest(id=item["target"],
+        await account(functions.contacts.EditContactRequest(id=item["target"],
                                          first_name=item["first_name"],
                                          last_name=item["last_name"]))
         return "Contact name updated."
@@ -656,44 +633,44 @@ async def execute_confirmed(item):
     if kind == "add_member":
         entity, member = item["target"], item["member"]
         if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
-            await account(InviteToChannelRequest(entity, [member]))
+            await account(functions.channels.InviteToChannelRequest(entity, [member]))
         else:
-            await account(AddChatUserRequest(entity, member, fwd_limit=50))
+            await account(functions.messages.AddChatUserRequest(entity, member, fwd_limit=50))
         return "Member added where Telegram permissions allow."
     if kind == "remove_member":
         entity, member = item["target"], item["member"]
         if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
-            await account(EditBannedRequest(entity, member, ChatBannedRights(until_date=None, view_messages=True)))
+            await account(EditBannedRequest(entity, member, types.ChatBannedRights(until_date=None, view_messages=True)))
         else:
-            await account(DeleteChatUserRequest(entity, member))
+            await account(functions.messages.DeleteChatUserRequest(entity, member))
         return "Member removed where Telegram permissions allow."
     if kind == "promote_admin":
-        rights = ChatAdminRights(
+        rights = types.ChatAdminRights(
             change_info=True, post_messages=True, edit_messages=True, delete_messages=True,
             ban_users=True, invite_users=True, pin_messages=True, add_admins=False,
             manage_call=True, anonymous=False, manage_topics=True
         )
-        await account(EditAdminRequest(item["target"], item["member"], rights, rank="Admin"))
+        await account(functions.channels.EditAdminRequest(item["target"], item["member"], rights, rank="Admin"))
         return "Admin promotion request completed where permissions allow."
     if kind == "set_chat_title":
         entity = item["target"]
         if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
-            await account(EditTitleRequest(entity, item["title"]))
+            await account(functions.channels.EditTitleRequest(entity, item["title"]))
         else:
-            await account(EditChatTitleRequest(entity, item["title"]))
+            await account(functions.messages.EditChatTitleRequest(entity, item["title"]))
         return "Chat title updated."
     if kind == "set_chat_about":
-        await account(EditAboutRequest(item["target"], item["about"]))
+        await account(functions.channels.EditAboutRequest(item["target"], item["about"]))
         return "Chat description updated where Telegram permits."
     if kind in ("create_group", "create_channel"):
         if kind == "create_channel":
-            result = await account(CreateChannelRequest(title=item["title"], about=item["about"],
+            result = await account(functions.channels.CreateChannelRequest(title=item["title"], about=item["about"],
                                                         broadcast=True, megagroup=False))
             return f"Channel created: {display_name(result.chats[0])}"
         if not item["member"]:
             return "To create a Telegram group, provide at least one existing Telegram username or contact."
         member = await resolve(item["member"])
-        result = await account(CreateChatRequest(users=[member], title=item["title"]))
+        result = await account(functions.messages.CreateChatRequest(users=[member], title=item["title"]))
         return f"Group created: {display_name(result.chats[0])}"
     return "No action was performed."
 
@@ -921,5 +898,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    from telethon import functions
     asyncio.run(main())
