@@ -1,37 +1,52 @@
 # Telegram Personal Assistant
 
-An owner-only Telegram control bot, prepared for a separately authorized personal Telegram account integration.
+Owner-only Telegram assistant controlled through ordinary natural-language messages. It uses **xAI Grok** to interpret requests and Telethon to access the separately authorized personal Telegram account.
 
-## Current status
+## No saved commands
 
-The first deployable control-bot foundation is in place:
-- Only the configured owner can use the assistant.
-- Non-owner users receive exactly: `Unauthorized user.`
-- The owner greeting is: `Hello boss, how can I help you?`
-- HTTP health checks are available at `/` and `/health`.
-- Optional Neon PostgreSQL connectivity is checked at startup.
-- The bot does not collect Telegram login codes, two-step verification passwords, or session files.
+The bot does not register slash-command handlers or a command menu. The owner writes requests in normal language.
 
-**Important:** The personal Telegram account is not connected yet. The control bot and a personal Telegram user account are different Telegram identities. A separate secure authorization flow on the owner's trusted device is required before personal-account actions can be implemented.
+Examples:
+- "Send John a message saying I'll call him later."
+- "Show me all my chats."
+- "Show my groups."
+- "Show my saved contacts."
+- "Show my recent conversations."
+- "Show my conversation with John."
+- "Find messages containing the meeting address."
+- "Edit the message I sent saying I'll be late."
+- "Delete the message I sent yesterday."
+- "Forward that message to the family group."
+- "Archive my chat with John."
+- "Show my Telegram profile."
 
-## Files
+Outbound and destructive actions ask for a yes/no confirmation. The bot only responds to the configured owner; other users receive exactly `Unauthorized user.`.
 
-- `app.py` — Telegram bot and HTTP health server
-- `requirements.txt` — Python dependencies
-- `Procfile` — hosting start command
-- `.env.example` — environment variable template
-- `.gitignore` — excludes secrets, caches, and session files
+## Current implementation
 
-## Hosting setup
+The code currently handles natural-language requests for sending messages, listing chats/groups/channels, contacts, recent chats, message history and search, profile details, editing/deleting messages sent by the account, forwarding, archiving/unarchiving, and marking chats unread.
 
-1. Create a Telegram bot with BotFather and copy its token.
-2. Add these environment variables in EthioDeploy:
-   - `BOT_TOKEN` — bot token (keep private)
-   - `OWNER_TELEGRAM_ID` — owner's numeric Telegram ID (currently configured as `6939310373`)
-   - `DATABASE_URL` — Neon PostgreSQL connection string (optional for the initial bot test)
-   - `PORT` — use `3000` if required by the hosting service
-3. Deploy from the repository. The start command is `python app.py`.
-4. Open the bot and send `/start`. The owner should receive the configured greeting.
-5. Check `/health` on the deployed service to confirm the HTTP process is alive.
+Telegram permissions, privacy settings, rate limits, and API restrictions still apply. Some requests may require clarification when a name or message cannot be uniquely identified.
 
-Never commit `.env`, bot tokens, Telegram login codes, 2FA passwords, or Telegram session files.
+## Required EthioDeploy environment variables
+
+Set these privately in EthioDeploy. Do not commit secrets to GitHub.
+
+- `BOT_TOKEN` — Telegram bot token from BotFather.
+- `OWNER_TELEGRAM_ID` — owner's numeric Telegram ID (default in code: `6939310373`).
+- `XAI_API_KEY` — API key for xAI Grok.
+- `XAI_MODEL` — Grok model name (default: `grok-3-mini`).
+- `TELEGRAM_API_ID` — Telegram API ID from `my.telegram.org`.
+- `TELEGRAM_API_HASH` — Telegram API hash from `my.telegram.org`.
+- `TELEGRAM_SESSION` — authorized Telethon StringSession for the owner's personal account.
+- `PORT` — hosting port (usually `3000`).
+
+## Personal-account authorization
+
+The bot deliberately does not collect login codes or two-step verification passwords in Telegram chat. The personal-account session must be created separately on a trusted device and then stored as a private EthioDeploy environment variable. Never put the session string in this repository or send it to anyone.
+
+## Deploy
+
+EthioDeploy should install `requirements.txt` and start the service using the `Procfile` command: `python app.py`.
+
+Health check: `/health`.
