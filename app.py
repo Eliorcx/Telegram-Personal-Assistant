@@ -1525,8 +1525,18 @@ async def execute_confirmed(item):
         await account(functions.contacts.BlockRequest(item["target"]))
         return "User blocked."
     if kind == "unblock_user":
-        await account(functions.contacts.UnblockRequest(item["target"]))
-        return "User unblocked."
+        user_id = item.get("target_user_id")
+        if not user_id:
+            old_target = item.get("target")
+            user_id = getattr(old_target, "id", None)
+        if not user_id:
+            raise ValueError("No valid Telegram user was selected. Nothing was unblocked.")
+        user = await account.get_entity(int(user_id))
+        if not isinstance(user, types.User) or not getattr(user, "id", None):
+            raise ValueError("Telegram could not resolve the selected blocked user. Nothing was unblocked.")
+        input_user = await account.get_input_entity(user)
+        await account(functions.contacts.UnblockRequest(id=input_user))
+        return f"User unblocked: {display_name(user)}."
     if kind == "pin_message":
         await account.pin_message(item["target"], item["message_id"])
         return "Message pinned where Telegram permits."
