@@ -81,6 +81,7 @@ chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chat
 list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
 statistics, list_folders, list_stickers, list_blocked, chat_info, pinned_messages, list_admins, message_link,
 list_topics, create_topic, close_topic, reopen_topic, delete_topic_history,
+send_poll, vote_poll, send_location, send_contact, restrict_member, unrestrict_member,
 set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
 delete_profile_photo, history, search, send, send_media, reply, edit, delete, forward,
 pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
@@ -92,7 +93,8 @@ delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
 triggers_any,triggers_all,require_number,exact_match,cooldown_seconds,
-reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only.
+reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,
+poll_question,poll_options,poll_option,latitude,longitude,contact_phone,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
 ask a question. For send, reply, forward, media, group/channel administration, and
@@ -418,12 +420,12 @@ async def run_action(obj):
             return "Send the new profile photo here. I'll ask for confirmation before applying it."
         set_pending("delete_profile_photo")
         return "Confirm deleting your current Telegram profile photo? Reply yes or no."
-    if action in ("send", "send_media", "reply", "edit", "delete", "forward",
+    if action in ("send", "send_media", "send_poll", "send_location", "send_contact", "vote_poll", "reply", "edit", "delete", "forward",
                   "pin_message", "unpin_message", "set_reaction", "clear_reaction",
                   "block_user", "unblock_user",
                   "download_media", "join", "leave", "mute", "unmute", "mark_read",
                   "mark_unread", "archive", "unarchive", "add_member", "remove_member",
-                  "promote_admin", "set_chat_title", "set_chat_about", "invite_link",
+                  "promote_admin", "restrict_member", "unrestrict_member", "set_chat_title", "set_chat_about", "invite_link",
                   "list_participants", "list_admins", "pinned_messages", "message_link",
                   "save_message", "draft", "create_topic", "close_topic", "reopen_topic", "delete_topic_history"):
         entity = await resolve(target_text) if target_text and action not in ("save_message",) else None
@@ -437,6 +439,44 @@ async def run_action(obj):
         if action == "send_media":
             set_pending("await_media", target=entity, caption=str(obj.get("text", "")))
             return f"Send the photo, video, audio or document to send to {display_name(entity)}."
+        if action == "send_poll":
+            question = str(obj.get("poll_question", "")).strip()
+            options = obj.get("poll_options") or []
+            if isinstance(options, str):
+                options = [v.strip() for v in options.split("|") if v.strip()]
+            options = [str(v).strip() for v in options if str(v).strip()]
+            if not question or not 2 <= len(options) <= 10:
+                return "A poll needs a question and between 2 and 10 answer options. Separate options with |."
+            set_pending("send_poll", target=entity, poll_question=question, poll_options=options)
+            return f"Confirm creating this poll in {display_name(entity)}?\\n\\n{question}\\n" + "\\n".join(f"• {v}" for v in options) + "\\n\\nReply yes or no."
+        if action == "send_location":
+            try:
+                latitude, longitude = float(obj.get("latitude")), float(obj.get("longitude"))
+            except (TypeError, ValueError):
+                return "Provide the latitude and longitude for the location."
+            if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+                return "Those coordinates are outside the valid latitude/longitude range."
+            set_pending("send_location", target=entity, latitude=latitude, longitude=longitude)
+            return f"Confirm sharing these coordinates with {display_name(entity)}? Reply yes or no."
+        if action == "send_contact":
+            phone = re.sub(r"[\\s()-]", "", str(obj.get("contact_phone", obj.get("phone", ""))))
+            first = str(obj.get("contact_first_name", obj.get("first_name", ""))).strip()
+            last = str(obj.get("contact_last_name", obj.get("last_name", ""))).strip()
+            if not re.fullmatch(r"\\+?\\d{7,16}", phone) or not first:
+                return "Provide the contact's international phone number and first name."
+            set_pending("send_contact", target=entity, phone=phone, first_name=first, last_name=last)
+            return f"Confirm sharing {first} {last} ({phone}) with {display_name(entity)}? Reply yes or no."
+        if action == "vote_poll":
+            message = await find_message(entity, obj)
+            poll = getattr(getattr(message, "media", None), "poll", None)
+            if not poll:
+                return "That message is not a poll. Give me the poll message ID or a unique phrase."
+            option_text = str(obj.get("poll_option", obj.get("text", ""))).strip().casefold()
+            matches = [a for a in poll.answers if a.text.casefold() == option_text]
+            if len(matches) != 1:
+                return "Available poll options: " + ", ".join(a.text for a in poll.answers)
+            set_pending("vote_poll", target=entity, message_id=message.id, poll_option=matches[0].option)
+            return f"Confirm voting for '{matches[0].text}' in poll {message.id}? Reply yes or no."
         if action == "reply":
             message = await find_message(entity, obj)
             text_value = str(obj.get("text", "")).strip()
@@ -504,10 +544,17 @@ async def run_action(obj):
             member = await resolve(obj.get("member"))
             set_pending("remove_member", target=entity, member=member)
             return f"Confirm removing {display_name(member)} from {display_name(entity)}? Reply yes or no."
-        if action == "promote_admin":
+        if action in ("promote_admin", "restrict_member", "unrestrict_member"):
             member = await resolve(obj.get("member"))
-            set_pending("promote_admin", target=entity, member=member)
-            return f"Confirm promoting {display_name(member)} to admin in {display_name(entity)}? Reply yes or no."
+            if action == "promote_admin":
+                set_pending(action, target=entity, member=member)
+                return f"Confirm promoting {display_name(member)} to admin in {display_name(entity)}? Reply yes or no."
+            try:
+                duration = max(0, min(31536000, int(obj.get("until_seconds") or 0)))
+            except (TypeError, ValueError):
+                duration = 0
+            set_pending(action, target=entity, member=member, until_seconds=duration)
+            return f"Confirm {'restricting' if action == 'restrict_member' else 'removing restrictions from'} {display_name(member)}? Reply yes or no."
         if action == "set_chat_title":
             title = str(obj.get("text", obj.get("group_title", obj.get("channel_title", "")))).strip()
             if not title:
@@ -679,6 +726,23 @@ async def execute_confirmed(item):
         kwargs = {"reply_to": item["topic_id"]} if item.get("topic_id") else {}
         await account.send_message(item["target"], item["text"], **kwargs)
         return "Message sent."
+    if kind == "send_poll":
+        answers = [types.PollAnswer(text=value, option=bytes([i])) for i, value in enumerate(item["poll_options"])]
+        poll = types.Poll(id=utils.generate_random_long(), question=types.TextWithEntities(text=item["poll_question"], entities=[]), answers=answers, public_voters=False, multiple_choice=False, quiz=False)
+        media = types.InputMediaPoll(poll=poll)
+        await account(functions.messages.SendMediaRequest(peer=item["target"], media=media, message="", random_id=utils.generate_random_long()))
+        return "Poll created."
+    if kind == "send_location":
+        media = types.InputMediaGeoPoint(geo_point=types.InputGeoPoint(lat=item["latitude"], long=item["longitude"]))
+        await account(functions.messages.SendMediaRequest(peer=item["target"], media=media, message="", random_id=utils.generate_random_long()))
+        return "Location shared."
+    if kind == "send_contact":
+        media = types.InputMediaContact(phone_number=item["phone"], first_name=item["first_name"], last_name=item.get("last_name", ""), vcard="")
+        await account(functions.messages.SendMediaRequest(peer=item["target"], media=media, message="", random_id=utils.generate_random_long()))
+        return "Contact shared."
+    if kind == "vote_poll":
+        await account(functions.messages.SendVoteRequest(peer=item["target"], msg_id=item["message_id"], options=[item["poll_option"]]))
+        return "Poll vote submitted."
     if kind == "reply":
         reply_to = item.get("message_id") or item.get("topic_id")
         await account.send_message(item["target"], item["text"], reply_to=reply_to)
@@ -799,6 +863,14 @@ async def execute_confirmed(item):
         else:
             await account(functions.messages.DeleteChatUserRequest(entity, member))
         return "Member removed where Telegram permissions allow."
+    if kind in ("restrict_member", "unrestrict_member"):
+        if kind == "unrestrict_member":
+            rights = types.ChatBannedRights(until_date=None, view_messages=False, send_messages=False, send_media=False, send_stickers=False, send_gifs=False, send_games=False, send_inline=False, embed_links=False)
+        else:
+            until = datetime.now(timezone.utc) + __import__("datetime").timedelta(seconds=item.get("until_seconds", 0)) if item.get("until_seconds") else None
+            rights = types.ChatBannedRights(until_date=until, view_messages=False, send_messages=True, send_media=True, send_stickers=True, send_gifs=True, send_games=True, send_inline=True, embed_links=True)
+        await account(functions.channels.EditBannedRequest(item["target"], item["member"], rights))
+        return "Member restrictions updated where Telegram permissions allow."
     if kind == "promote_admin":
         rights = types.ChatAdminRights(
             change_info=True, post_messages=True, edit_messages=True, delete_messages=True,
