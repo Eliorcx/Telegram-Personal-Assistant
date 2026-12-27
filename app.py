@@ -84,7 +84,7 @@ statistics, list_folders, create_folder, edit_folder, delete_folder, add_chat_to
 list_topics, create_topic, close_topic, reopen_topic, delete_topic_history,
 send_poll, vote_poll, send_location, send_contact, restrict_member, unrestrict_member,
 set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
-delete_profile_photo, history, search, send, send_media, reply, edit, delete, forward,
+delete_profile_photo, history, search, send, send_media, send_voice, send_video_note, send_gif, reply, edit, delete, forward,
 pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
 unarchive, mute, unmute, mark_read, mark_unread, join, leave, create_group,
 create_channel, add_member, remove_member, promote_admin, set_chat_title,
@@ -588,7 +588,7 @@ async def run_action(obj):
         set_pending("set_chat_about", target=entity, about=value)
         return f"Confirm changing the description of {display_name(entity)}? Reply yes or no."
 
-    if action in ("send", "send_media", "send_poll", "send_location", "send_contact", "vote_poll", "reply", "edit", "delete", "forward",
+    if action in ("send", "send_media", "send_voice", "send_video_note", "send_gif", "send_poll", "send_location", "send_contact", "vote_poll", "reply", "edit", "delete", "forward",
                   "pin_message", "unpin_message", "set_reaction", "clear_reaction",
                   "block_user", "unblock_user",
                   "download_media", "join", "leave", "mute", "unmute", "mark_read",
