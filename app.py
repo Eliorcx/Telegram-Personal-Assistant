@@ -17,7 +17,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, MessageHandler, ContextTypes, filters
 from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import SessionPasswordNeededError, ApiIdInvalidError
 from cryptography.fernet import Fernet
 from telethon.tl import functions, types
 
@@ -2359,13 +2359,23 @@ async def web_link_start(request):
             web_login_phone_code_hash = sent.phone_code_hash
             web_login_state = {"status": "code_required", "message": "Telegram sent a login code. Check the official Telegram app or SMS and enter the code here."}
             return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+        except ApiIdInvalidError:
+            log.error("Telegram rejected the configured API_ID/API_HASH pair during website login.")
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return _web_json_error(
+                "Telegram rejected the API_ID/API_HASH pair. In EthioDeploy, replace API_ID and API_HASH with the matching values from the same Telegram API application, then redeploy.",
+                503
+            )
         except Exception as exc:
             log.warning("Website Telegram code request failed (%s).", type(exc).__name__)
             try:
                 await client.disconnect()
             except Exception:
                 pass
-            return _web_json_error("Telegram could not send a login code. Check the phone number and try again later.", 502)
+            return _web_json_error("Telegram could not send a login code right now. Check the phone number and deployment logs, then try again.", 502)
 
 
 async def web_link_code(request):
