@@ -96,7 +96,7 @@ Fields: action,target,text,query,source,message_hint,question,reply,phone,first_
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
 triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
 reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,media_type,discussion_group,reaction_mode,reactions,exception_mode,enabled,send_messages,send_media,send_stickers,send_polls,embed_links,invite_users,pin_messages,change_info,
-poll_question,poll_options,poll_option,latitude,longitude,contact_phone,invite_link,seconds,,contact_first_name,contact_last_name,until_seconds.
+poll_question,poll_options,poll_option,quiz,multiple_choice,correct_option,latitude,longitude,contact_phone,invite_link,seconds,,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
 ask a question. For automatic replies, target may be one group/channel name or public t.me link, or targets may contain several joined groups/channels. If no target is specified, the rule applies to all joined groups/channels. Never auto-join private invite links to create a rule. Confirm automation creation by showing its scope, trigger, and exact reply. For send, reply, forward, media, group/channel administration, and destructive changes, prepare a confirmation before doing it. Never expose secrets.
@@ -810,7 +810,13 @@ async def run_action(obj):
             options = [str(v).strip() for v in options if str(v).strip()]
             if not question or not 2 <= len(options) <= 10:
                 return "A poll needs a question and between 2 and 10 answer options. Separate options with |."
-            set_pending("send_poll", target=entity, poll_question=question, poll_options=options)
+            quiz = bool(obj.get("quiz", False))
+            multiple = bool(obj.get("multiple_choice", False))
+            correct = str(obj.get("correct_option", "")).strip()
+            correct_index = next((i for i, value in enumerate(options) if value.casefold() == correct.casefold()), -1) if correct else -1
+            if quiz and correct_index < 0:
+                return "For a quiz poll, provide correct_option matching one answer exactly."
+            set_pending("send_poll", target=entity, poll_question=question, poll_options=options, quiz=quiz, multiple_choice=multiple, correct_index=correct_index)
             return f"Confirm creating this poll in {display_name(entity)}?\\n\\n{question}\\n" + "\\n".join(f"• {v}" for v in options) + "\\n\\nReply yes or no."
         if action == "send_location":
             try:
@@ -1249,8 +1255,11 @@ async def execute_confirmed(item):
         return "Message sent."
     if kind == "send_poll":
         answers = [types.PollAnswer(text=value, option=bytes([i])) for i, value in enumerate(item["poll_options"])]
-        poll = types.Poll(id=utils.generate_random_long(), question=types.TextWithEntities(text=item["poll_question"], entities=[]), answers=answers, public_voters=False, multiple_choice=False, quiz=False)
-        media = types.InputMediaPoll(poll=poll)
+        poll = types.Poll(id=utils.generate_random_long(), question=types.TextWithEntities(text=item["poll_question"], entities=[]), answers=answers, public_voters=False, multiple_choice=bool(item.get("multiple_choice", False)), quiz=bool(item.get("quiz", False)))
+        media_kwargs = {"poll": poll}
+        if item.get("quiz"):
+            media_kwargs["correct_answers"] = [bytes([int(item["correct_index"])])]
+        media = types.InputMediaPoll(**media_kwargs)
         await account(functions.messages.SendMediaRequest(peer=item["target"], media=media, message="", random_id=utils.generate_random_long()))
         return "Poll created."
     if kind == "send_location":
