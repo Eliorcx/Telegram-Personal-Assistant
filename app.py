@@ -14,23 +14,45 @@ from telegram import Update
 from telegram.ext import Application, MessageHandler, ContextTypes, filters
 from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
-from telethon.tl.functions.contacts import ImportContactsRequest, BlockRequest, UnblockRequest
-from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest, GetAuthorizationsRequest
-from telethon.tl.functions.messages import UpdatePinnedMessageRequest
-from telethon.tl.types import InputPhoneContact
+from telethon.tl.functions.contacts import (
+    ImportContactsRequest, DeleteContactsRequest, BlockRequest, UnblockRequest,
+    EditContactRequest
+)
+from telethon.tl.functions.account import (
+    UpdateProfileRequest, UpdateUsernameRequest, GetAuthorizationsRequest,
+    ResetAuthorizationRequest
+)
+from telethon.tl.functions.messages import (
+    UpdatePinnedMessageRequest, SendReactionRequest, ExportChatInviteRequest,
+    EditChatTitleRequest, AddChatUserRequest, DeleteChatUserRequest,
+    CreateChatRequest, CreateChannelRequest, EditChatAboutRequest,
+    EditExportedChatInviteRequest, SaveDraftRequest, GetDialogFiltersRequest
+)
+from telethon.tl.functions.channels import (
+    InviteToChannelRequest, EditAdminRequest, EditBannedRequest,
+    EditTitleRequest, EditAboutRequest, JoinChannelRequest,
+    LeaveChannelRequest
+)
+from telethon.tl.types import (
+    InputPhoneContact, ChatAdminRights, ChatBannedRights, ReactionEmoji,
+    InputPeerNotifySettings, InputPrivacyKeyStatusTimestamp,
+    InputPrivacyValueAllowAll, InputPrivacyValueDisallowAll
+)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_TELEGRAM_ID", "6939310373"))
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 TG_API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
 TG_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 TG_SESSION = os.getenv("TELEGRAM_SESSION", "")
 PORT = int(os.getenv("PORT", "3000"))
 DB_PATH = os.getenv("ASSISTANT_DB", "assistant.sqlite3")
+MAX_UPLOAD = 20 * 1024 * 1024
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
-log = logging.getLogger("telegram-assistant")
+log = logging.getLogger("telegram-personal-assistant")
 account: Optional[TelegramClient] = None
 pending = None
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -42,25 +64,63 @@ CREATE TABLE IF NOT EXISTS scheduled (
 );
 CREATE TABLE IF NOT EXISTS auto_replies (
  id INTEGER PRIMARY KEY AUTOINCREMENT, keyword TEXT NOT NULL, reply TEXT NOT NULL,
- enabled INTEGER NOT NULL DEFAULT 1
+ enabled INTEGER NOT NULL DEFAULT 1, first_only INTEGER NOT NULL DEFAULT 0,
+ peer TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS auto_reply_seen (
+ peer TEXT PRIMARY KEY, first_seen TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS action_log (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL,
+ target TEXT NOT NULL DEFAULT '', result TEXT NOT NULL, created_at TEXT NOT NULL
 );
 """)
+# Safe schema upgrades for existing databases.
+for statement in (
+    "ALTER TABLE auto_replies ADD COLUMN first_only INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE auto_replies ADD COLUMN peer TEXT NOT NULL DEFAULT ''"
+):
+    try:
+        db.execute(statement)
+    except sqlite3.OperationalError:
+        pass
 db.commit()
 
-INSTRUCTIONS = """You are the intent parser for the owner's personal Telegram assistant.
-Return exactly one JSON object. Never invent IDs, names, phone numbers, dates or message text.
-Actions:
-chat, send, send_media, list_chats, list_private, list_groups, list_channels,
-list_contacts, recent_chats, history, search, profile, save_contact, edit, delete,
-forward, archive, unarchive, mark_unread, join, leave, schedule, list_scheduled,
-cancel_scheduled, add_auto_reply, list_auto_replies, delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply,
-set_profile, set_username, block_user, unblock_user, pin_message, unpin_message, list_sessions, clarify.
-Fields may include: action,target,text,query,source,message_hint,question,reply,
-phone,first_name,last_name,schedule_at,scheduled_id,keyword,rule_id,about,username.
-schedule_at must be an ISO-8601 date/time with timezone. If user gives an ambiguous
-time or person, ask a question. For send_media, identify recipient and caption.
-Do not treat a phone number as a message. Do not claim an action succeeded.
+INSTRUCTIONS = """You are the natural-language intent parser for an owner's personal Telegram account.
+Return exactly one JSON object. Do not invent names, IDs, phone numbers, dates, text, or URLs.
+The Telegram work is performed by the owner's authorized personal account through Telethon.
+Groq is only the language/voice understanding provider; never claim an action happened.
+Allowed actions:
+chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chats,
+list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
+set_username, list_sessions, revoke_session, profile_photo, set_profile_photo,
+delete_profile_photo, history, search, send, send_media, reply, edit, delete, forward,
+pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
+unarchive, mute, unmute, mark_read, mark_unread, join, leave, create_group,
+create_channel, add_member, remove_member, promote_admin, set_chat_title,
+set_chat_about, invite_link, list_participants, save_message, draft,
+schedule, list_scheduled, cancel_scheduled, add_auto_reply, list_auto_replies,
+delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
+Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
+last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
+reaction,session_hash,member,group_title,channel_title,description,voice.
+Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
+specific message, ask for a unique phrase or message ID. If the target is ambiguous,
+ask a question. For send, reply, forward, media, group/channel administration, and
+destructive changes, prepare a confirmation before doing it. Never expose secrets.
 For casual conversation use chat. Return JSON only."""
+
+
+def log_action(action, target="", result="ok"):
+    try:
+        db.execute(
+            "INSERT INTO action_log(action,target,result,created_at) VALUES(?,?,?,?)",
+            (action, str(target or "")[:250], str(result)[:500],
+             datetime.now(timezone.utc).isoformat())
+        )
+        db.commit()
+    except Exception:
+        log.exception("Could not write action log")
 
 
 async def groq_intent(user_text):
@@ -83,21 +143,51 @@ async def groq_intent(user_text):
             if response.status >= 400:
                 log.error("Groq API error %s: %s", response.status, data)
                 raise RuntimeError("Groq could not understand that request right now.")
-            raw = data["choices"][0]["message"]["content"]
-            return json.loads(raw)
+            return json.loads(data["choices"][0]["message"]["content"])
+
+
+async def groq_transcribe(path):
+    if not GROQ_API_KEY:
+        raise RuntimeError("Groq is not configured.")
+    timeout = aiohttp.ClientTimeout(total=90)
+    headers = {"Authorization": "Bearer " + GROQ_API_KEY}
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        with open(path, "rb") as audio:
+            form = aiohttp.FormData()
+            form.add_field("file", audio, filename=os.path.basename(path),
+                           content_type="application/octet-stream")
+            form.add_field("model", GROQ_STT_MODEL)
+            async with session.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers=headers, data=form
+            ) as response:
+                data = await response.json()
+                if response.status >= 400:
+                    raise RuntimeError("Groq voice transcription failed.")
+                return str(data.get("text", "")).strip()
 
 
 def display_name(entity):
     title = getattr(entity, "title", None)
     if title:
         return title
-    first = getattr(entity, "first_name", "") or ""
-    last = getattr(entity, "last_name", "") or ""
-    label = (first + " " + last).strip()
+    label = ((getattr(entity, "first_name", "") or "") + " " +
+             (getattr(entity, "last_name", "") or "")).strip()
     username = getattr(entity, "username", None)
     if username:
         label += f" (@{username})"
     return label or str(getattr(entity, "id", "Unknown"))
+
+
+def peer_key(entity):
+    return str(utils.get_peer_id(entity))
+
+
+def schedule_peer(entity):
+    # Store a resolvable public username where possible; otherwise use the
+    # signed Telegram peer ID, which Telethon can resolve from its session cache.
+    username = getattr(entity, "username", None)
+    return "@" + username if username else peer_key(entity)
 
 
 async def resolve(target):
@@ -111,8 +201,13 @@ async def resolve(target):
             return await account.get_entity(target)
         except Exception:
             if re.fullmatch(r"\+?\d{7,16}", target):
-                raise ValueError("Telegram could not resolve that number. Save it as a contact first or use their Telegram username.")
+                raise ValueError("Telegram could not resolve that number. Save it as a contact first or use their username.")
             raise
+    if target.lstrip("-").isdigit():
+        try:
+            return await account.get_entity(int(target))
+        except Exception:
+            pass
     matches = []
     async for dialog in account.iter_dialogs():
         if target.casefold() in display_name(dialog.entity).casefold():
@@ -120,19 +215,40 @@ async def resolve(target):
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
-        raise ValueError("Several matches found: " + "; ".join(display_name(x) for x in matches[:10]) + ". Please be more specific.")
+        raise ValueError("Several matches found: " + "; ".join(display_name(x) for x in matches[:10]) + ". Be more specific.")
     raise ValueError("I couldn't find that person or chat. Try their exact name or @username.")
 
 
-def peer_key(entity):
-    return str(utils.get_peer_id(entity))
-
-
 def format_message(message):
-    direction = "You" if message.out else "Them"
+    direction = "You" if message.out else display_name(message.sender) if message.sender else "Them"
     stamp = message.date.strftime("%Y-%m-%d %H:%M")
     body = message.message or ("[media]" if message.media else "[empty message]")
-    return f"{stamp} | {direction}: {body}"
+    return f"{stamp} | {direction} | ID {message.id}: {body}"
+
+
+async def find_message(entity, obj, require_out=False):
+    mid = obj.get("message_id")
+    if mid:
+        message = await account.get_messages(entity, ids=int(mid))
+        if not message:
+            raise ValueError("That message ID was not found in this chat.")
+        matches = [message]
+    else:
+        hint = str(obj.get("message_hint", "")).casefold().strip()
+        if not hint:
+            raise ValueError("Give me a message ID or a few unique words from the message.")
+        matches = []
+        async for message in account.iter_messages(entity, limit=300):
+            if hint in (message.raw_text or "").casefold():
+                matches.append(message)
+                if len(matches) > 1:
+                    break
+    if len(matches) != 1:
+        raise ValueError("I couldn't identify exactly one message. Give me a more specific phrase or message ID.")
+    message = matches[0]
+    if require_out and not message.out:
+        raise ValueError("I can only edit a message sent by your account.")
+    return message
 
 
 async def list_dialogs(action):
@@ -148,15 +264,21 @@ async def list_dialogs(action):
             continue
         if action == "list_private" and not is_private:
             continue
+        username = getattr(entity, "username", None)
         rows.append(f"{display_name(entity)}" +
-                    (f" | @{entity.username}" if getattr(entity, "username", None) else "") +
+                    (f" | @{username}" if username else "") +
                     f" | ID: {entity.id}")
     return "\n\n".join(rows) if rows else "No matching conversations found."
 
 
-async def run_action(obj):
+def set_pending(kind, **values):
     global pending
-    action = obj.get("action")
+    pending = {"kind": kind, **values}
+
+
+async def run_action(obj):
+    action = str(obj.get("action", ""))
+    target_text = obj.get("target", "")
     if action == "chat":
         return obj.get("reply", "Hello boss, how can I help you?")
     if action == "clarify":
@@ -171,100 +293,203 @@ async def run_action(obj):
         ) or "No saved contacts found."
     if action == "recent_chats":
         rows = []
-        async for dialog in account.iter_dialogs(limit=40):
+        async for dialog in account.iter_dialogs(limit=60):
             when = dialog.date.strftime("%Y-%m-%d %H:%M") if dialog.date else "unknown"
             rows.append(f"{display_name(dialog.entity)} | {when}")
         return "\n\n".join(rows) or "No recent conversations."
     if action == "profile":
         me = await account.get_me()
-        return (f"Name: {display_name(me)}\nUsername: @{me.username if me.username else 'not set'}"
-                f"\nPhone: {me.phone or 'not available'}\nID: {me.id}")
+        full = await account(functions.users.GetFullUserRequest(me))
+        about = getattr(full.full_user, "about", "") or ""
+        return (f"Name: {display_name(me)}\nUsername: @{me.username or 'not set'}"
+                f"\nPhone: {me.phone or 'not available'}\nID: {me.id}\nBio: {about or 'not set'}")
     if action == "save_contact":
         phone = re.sub(r"[\s()-]", "", str(obj.get("phone", "")))
         first = str(obj.get("first_name", "")).strip()
-        last = str(obj.get("last_name", "")).strip()
         if not re.fullmatch(r"\+?\d{7,16}", phone) or not first:
             return "Please provide a valid international phone number and the contact's first name."
-        pending = {"kind": "save_contact", "phone": phone, "first_name": first, "last_name": last}
-        return f"Confirm saving {first} {last} ({phone}) to your Telegram contacts? Reply yes or no."
+        set_pending("save_contact", phone=phone, first_name=first,
+                    last_name=str(obj.get("last_name", "")).strip())
+        return f"Confirm saving {first} {obj.get('last_name', '')} ({phone}) to your Telegram contacts? Reply yes or no."
+    if action in ("delete_contact", "rename_contact"):
+        entity = await resolve(target_text)
+        if action == "delete_contact":
+            set_pending("delete_contact", target=entity)
+            return f"Confirm removing {display_name(entity)} from your saved contacts? Reply yes or no."
+        set_pending("rename_contact", target=entity,
+                    first_name=str(obj.get("first_name", "")).strip(),
+                    last_name=str(obj.get("last_name", "")).strip())
+        return f"Confirm changing the saved contact name for {display_name(entity)}? Reply yes or no."
     if action == "history":
-        entity = await resolve(obj.get("target"))
-        messages = await account.get_messages(entity, limit=40)
+        entity = await resolve(target_text)
+        messages = await account.get_messages(entity, limit=60)
         return "\n\n".join(format_message(m) for m in reversed(messages)) or "No messages found."
     if action == "search":
-        entity = await resolve(obj["target"]) if obj.get("target") else None
+        entity = await resolve(target_text) if target_text else None
         query = str(obj.get("query", "")).strip()
         if not query:
             return "What words should I search for?"
-        messages = await account.get_messages(entity, search=query, limit=25)
-        return "\n\n".join(f"{m.id} | {format_message(m)}" for m in messages) or "No matching messages."
-    if action in ("send", "send_media", "edit", "delete", "forward", "join", "leave", "block_user", "unblock_user", "pin_message", "unpin_message"):
-        entity = await resolve(obj.get("target"))
+        messages = await account.get_messages(entity, search=query, limit=40)
+        return "\n\n".join(format_message(m) for m in messages) or "No matching messages."
+    if action == "list_sessions":
+        result = await account(GetAuthorizationsRequest())
+        rows = []
+        for item in result.authorizations:
+            rows.append(f"Device: {item.device_model or 'Unknown'} | Platform: {item.platform or 'Unknown'} | Current: {'yes' if item.current else 'no'} | Hash: {item.hash} | Active: {item.date_active}")
+        return "\n\n".join(rows) or "No active sessions were returned."
+    if action == "revoke_session":
+        session_hash = str(obj.get("session_hash", "")).strip()
+        if not session_hash.isdigit():
+            return "Provide the numeric session hash shown in your session list."
+        set_pending("revoke_session", session_hash=int(session_hash))
+        return f"Confirm terminating Telegram session {session_hash}? Do not terminate the current session. Reply yes or no."
+    if action == "profile_photo":
+        path = await account.download_profile_photo("me")
+        if not path:
+            return "No profile photo is currently set."
+        return f"Your profile photo was downloaded on the server as {os.path.basename(path)}."
+    if action in ("set_profile", "set_username", "set_profile_photo", "delete_profile_photo"):
+        if action == "set_profile":
+            fields = {k: str(obj.get(k, "")).strip() for k in ("first_name", "last_name", "about")}
+            if not any(fields.values()):
+                return "Tell me the new first name, last name, or bio."
+            set_pending("set_profile", **fields)
+            return "Confirm updating the requested profile fields? Reply yes or no."
+        if action == "set_username":
+            username = str(obj.get("username", "")).strip().lstrip("@")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username):
+                return "Enter a valid Telegram username (5–32 letters, numbers or underscores)."
+            set_pending("set_username", username=username)
+            return f"Confirm changing your username to @{username}? Reply yes or no."
+        if action == "set_profile_photo":
+            set_pending("await_profile_photo")
+            return "Send the new profile photo here. I'll ask for confirmation before applying it."
+        set_pending("delete_profile_photo")
+        return "Confirm deleting your current Telegram profile photo? Reply yes or no."
+    if action in ("send", "send_media", "reply", "edit", "delete", "forward",
+                  "pin_message", "unpin_message", "set_reaction", "clear_reaction",
+                  "download_media", "join", "leave", "mute", "unmute", "mark_read",
+                  "mark_unread", "archive", "unarchive", "add_member", "remove_member",
+                  "promote_admin", "set_chat_title", "set_chat_about", "invite_link",
+                  "list_participants", "save_message", "draft"):
+        entity = await resolve(target_text) if target_text and action not in ("save_message",) else None
         if action == "send":
-            message = str(obj.get("text", "")).strip()
-            if not message:
+            text_value = str(obj.get("text", "")).strip()
+            if not text_value:
                 return "What message should I send?"
-            pending = {"kind": "send", "target": entity, "text": message}
-            return f"Confirm sending to {display_name(entity)}:\n\n{message}\n\nReply yes or no."
+            set_pending("send", target=entity, text=text_value)
+            return f"Confirm sending to {display_name(entity)}:\n\n{text_value}\n\nReply yes or no."
         if action == "send_media":
-            pending = {"kind": "await_media", "target": entity, "caption": str(obj.get("text", ""))}
-            return f"Send the photo or document you want to send to {display_name(entity)}. I'll ask for confirmation before sending it."
-        if action == "block_user":
-            pending = {"kind": "block_user", "target": entity}
-            return f"Confirm blocking {display_name(entity)}? Reply yes or no."
-        if action == "unblock_user":
-            pending = {"kind": "unblock_user", "target": entity}
-            return f"Confirm unblocking {display_name(entity)}? Reply yes or no."
-        if action in ("pin_message", "unpin_message"):
-            hint = str(obj.get("message_hint", "")).casefold().strip()
-            if not hint:
-                return "Give me a few words from the message you want to pin or unpin."
-            recent = await account.get_messages(entity, limit=100)
-            matches = [m for m in recent if hint in (m.message or "").casefold()]
-            if len(matches) != 1:
-                return "I couldn't identify exactly one message. Give me a more specific phrase."
-            pending = {"kind": action, "target": entity, "id": matches[0].id}
-            return f"Confirm {'pinning' if action == 'pin_message' else 'unpinning'} that message in {display_name(entity)}? Reply yes or no."
+            set_pending("await_media", target=entity, caption=str(obj.get("text", "")))
+            return f"Send the photo, video, audio or document to send to {display_name(entity)}."
+        if action == "reply":
+            message = await find_message(entity, obj)
+            text_value = str(obj.get("text", "")).strip()
+            if not text_value:
+                return "What should the reply say?"
+            set_pending("reply", target=entity, message_id=message.id, text=text_value)
+            return f"Confirm replying to message {message.id} in {display_name(entity)}? Reply yes or no."
+        if action in ("edit", "delete", "forward", "pin_message", "unpin_message",
+                      "set_reaction", "clear_reaction", "download_media"):
+            message = await find_message(entity, obj, require_out=(action == "edit"))
+            if action == "edit":
+                replacement = str(obj.get("text", "")).strip()
+                if not replacement:
+                    return "What should the edited message say?"
+                set_pending("edit", target=entity, message_id=message.id, text=replacement)
+                return "Confirm editing your selected message? Reply yes or no."
+            if action == "delete":
+                set_pending("delete", target=entity, message_id=message.id)
+                return "Confirm deleting the selected message for everyone where Telegram allows? Reply yes or no."
+            if action == "forward":
+                source = entity
+                destination = await resolve(obj.get("source"))
+                set_pending("forward", target=destination, source=source, message_id=message.id)
+                return f"Confirm forwarding message {message.id} to {display_name(destination)}? Reply yes or no."
+            if action in ("pin_message", "unpin_message"):
+                set_pending(action, target=entity, message_id=message.id)
+                return f"Confirm {'pinning' if action == 'pin_message' else 'unpinning'} message {message.id}? Reply yes or no."
+            if action in ("set_reaction", "clear_reaction"):
+                reaction = str(obj.get("reaction", "")).strip()
+                if action == "set_reaction" and not reaction:
+                    return "Which reaction emoji should I use?"
+                set_pending(action, target=entity, message_id=message.id, reaction=reaction)
+                return f"Confirm changing the reaction on message {message.id}? Reply yes or no."
+            path = await account.download_media(message)
+            return f"Downloaded media: {os.path.basename(path)}" if path else "That message has no downloadable media."
+        if action in ("archive", "unarchive"):
+            await account.edit_folder(entity, folder=1 if action == "archive" else 0)
+            log_action(action, display_name(entity))
+            return f"{display_name(entity)} {'archived' if action == 'archive' else 'unarchived'}."
+        if action in ("mark_read", "mark_unread"):
+            if action == "mark_read":
+                await account.send_read_acknowledge(entity)
+                return f"Marked messages in {display_name(entity)} as read."
+            await account.send_read_acknowledge(entity, max_id=0)
+            return "Telegram may not allow marking a chat unread through this API; request sent."
+        if action in ("mute", "unmute"):
+            until = 2147483647 if action == "mute" else 0
+            set_pending(action, target=entity, mute_until=until)
+            return f"Confirm {'muting' if action == 'mute' else 'unmuting'} {display_name(entity)}? Reply yes or no."
         if action == "join":
-            pending = {"kind": "join", "target": entity}
+            set_pending("join", target=entity)
             return f"Confirm joining {display_name(entity)}? Reply yes or no."
         if action == "leave":
-            pending = {"kind": "leave", "target": entity}
+            set_pending("leave", target=entity)
             return f"Confirm leaving {display_name(entity)}? Reply yes or no."
-        hint = str(obj.get("message_hint", "")).casefold().strip()
-        if not hint:
-            return "Give me a few words from the message or its approximate date."
-        messages = await account.get_messages(entity, limit=150)
-        matches = [m for m in messages if hint in (m.message or "").casefold()]
-        if len(matches) != 1:
-            return "I couldn't identify exactly one message. Please give a more specific phrase."
-        message = matches[0]
-        if action == "edit":
-            if not message.out:
-                return "I can only edit messages sent by your account."
-            replacement = str(obj.get("text", "")).strip()
-            if not replacement:
-                return "What should the edited message say?"
-            pending = {"kind": "edit", "target": entity, "id": message.id, "text": replacement}
-            return "Confirm editing your selected message? Reply yes or no."
-        if action == "delete":
-            pending = {"kind": "delete", "target": entity, "id": message.id}
-            return "Confirm deleting the selected message? Reply yes or no."
-        source = await resolve(obj.get("source"))
-        pending = {"kind": "forward", "target": entity, "source": source, "id": message.id}
-        return f"Confirm forwarding the selected message to {display_name(entity)}? Reply yes or no."
-    if action in ("archive", "unarchive", "mark_unread"):
-        entity = await resolve(obj.get("target"))
-        if action == "archive":
-            await account.edit_folder(entity, folder=1)
-            return f"Archived {display_name(entity)}."
-        if action == "unarchive":
-            await account.edit_folder(entity, folder=0)
-            return f"Unarchived {display_name(entity)}."
-        await account.send_read_acknowledge(entity, max_id=0)
-        return f"Requested unread status for {display_name(entity)}. Telegram may limit this operation."
+        if action == "add_member":
+            member = await resolve(obj.get("member"))
+            set_pending("add_member", target=entity, member=member)
+            return f"Confirm adding {display_name(member)} to {display_name(entity)}? Reply yes or no."
+        if action == "remove_member":
+            member = await resolve(obj.get("member"))
+            set_pending("remove_member", target=entity, member=member)
+            return f"Confirm removing {display_name(member)} from {display_name(entity)}? Reply yes or no."
+        if action == "promote_admin":
+            member = await resolve(obj.get("member"))
+            set_pending("promote_admin", target=entity, member=member)
+            return f"Confirm promoting {display_name(member)} to admin in {display_name(entity)}? Reply yes or no."
+        if action == "set_chat_title":
+            title = str(obj.get("text", obj.get("group_title", obj.get("channel_title", "")))).strip()
+            if not title:
+                return "What should the new group or channel title be?"
+            set_pending("set_chat_title", target=entity, title=title)
+            return f"Confirm changing the title of {display_name(entity)} to {title}? Reply yes or no."
+        if action == "set_chat_about":
+            about = str(obj.get("about", obj.get("text", ""))).strip()
+            if not about:
+                return "What should the new group or channel description be?"
+            set_pending("set_chat_about", target=entity, about=about)
+            return f"Confirm updating the description of {display_name(entity)}? Reply yes or no."
+        if action == "invite_link":
+            result = await account(ExportChatInviteRequest(entity))
+            return f"Invite link: {result.link}"
+        if action == "list_participants":
+            rows = []
+            async for person in account.iter_participants(entity, limit=200):
+                rows.append(f"{display_name(person)} | ID: {person.id}" +
+                            (f" | @{person.username}" if person.username else ""))
+            return "\n\n".join(rows) or "No participants returned, or Telegram does not allow listing them."
+        if action == "save_message":
+            text_value = str(obj.get("text", "")).strip()
+            if not text_value:
+                return "What should I save to your Saved Messages?"
+            set_pending("send", target="me", text=text_value)
+            return f"Confirm saving this to Saved Messages?\n\n{text_value}\n\nReply yes or no."
+        if action == "draft":
+            text_value = str(obj.get("text", "")).strip()
+            await account(SaveDraftRequest(peer=entity, message=text_value, no_webpage=True))
+            return f"Draft saved for {display_name(entity)}."
+    if action in ("create_group", "create_channel"):
+        title = str(obj.get("group_title", obj.get("channel_title", obj.get("text", "")))).strip()
+        if not title:
+            return "What should the new group or channel be called?"
+        member = str(obj.get("member", "")).strip()
+        set_pending(action, title=title, member=member,
+                    about=str(obj.get("description", obj.get("about", ""))).strip())
+        return f"Confirm creating the {'group' if action == 'create_group' else 'channel'} named {title}? Reply yes or no."
     if action == "schedule":
-        entity = await resolve(obj.get("target"))
+        entity = await resolve(target_text)
         message = str(obj.get("text", "")).strip()
         raw_time = str(obj.get("schedule_at", "")).strip()
         if not message or not raw_time:
@@ -272,35 +497,59 @@ async def run_action(obj):
         try:
             when = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
             if when.tzinfo is None:
-                return "Please include a timezone or UTC offset in the scheduled time."
+                return "Include a timezone or UTC offset in the scheduled time."
             when = when.astimezone(timezone.utc)
         except ValueError:
             return "I couldn't understand that date and time. Please provide an exact date and time."
         if when.timestamp() <= datetime.now(timezone.utc).timestamp():
             return "That scheduled time is in the past."
         cur = db.execute("INSERT INTO scheduled(peer,message,send_at) VALUES(?,?,?)",
-                         (peer_key(entity), message, when.isoformat()))
+                         (schedule_peer(entity), message, when.isoformat()))
         db.commit()
         return f"Scheduled message #{cur.lastrowid} for {display_name(entity)} at {when.isoformat()} (UTC)."
     if action == "list_scheduled":
-        rows = db.execute("SELECT id,peer,message,send_at FROM scheduled WHERE status='pending' ORDER BY send_at").fetchall()
-        return "\n\n".join(f"#{r['id']} | peer {r['peer']} | {r['send_at']}\n{r['message']}" for r in rows) or "No pending scheduled messages."
+        rows = db.execute("SELECT id,peer,message,send_at,status FROM scheduled WHERE status IN ('pending','failed') ORDER BY send_at").fetchall()
+        return "\n\n".join(f"#{r['id']} | {r['peer']} | {r['send_at']} | {r['status']}\n{r['message']}" for r in rows) or "No pending scheduled messages."
     if action == "cancel_scheduled":
         rid = int(obj.get("scheduled_id") or 0)
         cur = db.execute("UPDATE scheduled SET status='cancelled' WHERE id=? AND status='pending'", (rid,))
         db.commit()
         return "Scheduled message cancelled." if cur.rowcount else "I couldn't find that pending scheduled message."
-    if action == "add_auto_reply":
-        keyword = str(obj.get("keyword", "")).strip()
+    if action in ("add_auto_reply", "edit_auto_reply"):
+        keyword = str(obj.get("keyword", "")).strip().casefold()
         reply = str(obj.get("text", obj.get("reply", ""))).strip()
-        if not keyword or not reply:
-            return "Please specify the trigger keyword and the exact automatic reply."
-        cur = db.execute("INSERT INTO auto_replies(keyword,reply) VALUES(?,?)", (keyword.casefold(), reply))
+        rid = int(obj.get("rule_id") or 0)
+        first_only = 1 if obj.get("first_only") else 0
+        peer = str(obj.get("target", "")).strip()
+        if action == "add_auto_reply":
+            if not keyword or not reply:
+                return "Specify both the trigger keyword and the exact reply."
+            cur = db.execute("INSERT INTO auto_replies(keyword,reply,first_only,peer) VALUES(?,?,?,?)",
+                             (keyword, reply, first_only, peer))
+            db.commit()
+            return f"Automatic reply #{cur.lastrowid} created."
+        fields, values = [], []
+        if keyword:
+            fields.append("keyword=?"); values.append(keyword)
+        if reply:
+            fields.append("reply=?"); values.append(reply)
+        if "first_only" in obj:
+            fields.append("first_only=?"); values.append(first_only)
+        if "target" in obj:
+            fields.append("peer=?"); values.append(peer)
+        if not fields:
+            return "Provide a new keyword, reply, target, or first-message setting."
+        values.append(rid)
+        cur = db.execute("UPDATE auto_replies SET " + ",".join(fields) + " WHERE id=?", values)
         db.commit()
-        return f"Automatic reply #{cur.lastrowid} created for keyword: {keyword}"
+        return "Automatic reply updated." if cur.rowcount else "I couldn't find that rule."
     if action == "list_auto_replies":
-        rows = db.execute("SELECT id,keyword,reply,enabled FROM auto_replies ORDER BY id").fetchall()
-        return "\n\n".join(f"#{r['id']} | {'ON' if r['enabled'] else 'OFF'}\nWhen message contains: {r['keyword']}\nReply: {r['reply']}" for r in rows) or "No automatic replies configured."
+        rows = db.execute("SELECT * FROM auto_replies ORDER BY id").fetchall()
+        return "\n\n".join(
+            f"#{r['id']} | {'ON' if r['enabled'] else 'OFF'} | first-only: {'yes' if r['first_only'] else 'no'}"
+            f"\nTarget: {r['peer'] or 'all chats'}\nKeyword: {r['keyword']}\nReply: {r['reply']}"
+            for r in rows
+        ) or "No automatic replies configured."
     if action == "delete_auto_reply":
         rid = int(obj.get("rule_id") or 0)
         cur = db.execute("DELETE FROM auto_replies WHERE id=?", (rid,))
@@ -308,45 +557,10 @@ async def run_action(obj):
         return "Automatic reply deleted." if cur.rowcount else "I couldn't find that rule."
     if action in ("enable_auto_reply", "disable_auto_reply"):
         rid = int(obj.get("rule_id") or 0)
-        enabled = 1 if action == "enable_auto_reply" else 0
+        enabled = int(action == "enable_auto_reply")
         cur = db.execute("UPDATE auto_replies SET enabled=? WHERE id=?", (enabled, rid))
         db.commit()
         return ("Automatic reply enabled." if enabled else "Automatic reply disabled.") if cur.rowcount else "I couldn't find that rule."
-    if action == "edit_auto_reply":
-        rid = int(obj.get("rule_id") or 0)
-        keyword = str(obj.get("keyword", "")).strip().casefold()
-        reply = str(obj.get("text", obj.get("reply", ""))).strip()
-        if not keyword and not reply:
-            return "Provide a new trigger keyword, a new reply, or both."
-        fields, values = [], []
-        if keyword:
-            fields.append("keyword=?"); values.append(keyword)
-        if reply:
-            fields.append("reply=?"); values.append(reply)
-        values.append(rid)
-        cur = db.execute("UPDATE auto_replies SET " + ",".join(fields) + " WHERE id=?", values)
-        db.commit()
-        return "Automatic reply updated." if cur.rowcount else "I couldn't find that rule."
-    if action == "set_profile":
-        first = str(obj.get("first_name", "")).strip()
-        last = str(obj.get("last_name", "")).strip()
-        about = str(obj.get("about", "")).strip()
-        if not any((first, last, about)):
-            return "Tell me the new first name, last name, or bio."
-        pending = {"kind": "set_profile", "first_name": first, "last_name": last, "about": about}
-        return "Confirm updating the requested profile fields? Reply yes or no."
-    if action == "set_username":
-        username = str(obj.get("username", "")).strip().lstrip("@")
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username):
-            return "Enter a valid Telegram username (5–32 letters, numbers or underscores; it must start with a letter)."
-        pending = {"kind": "set_username", "username": username}
-        return f"Confirm changing your username to @{username}? Reply yes or no."
-    if action == "list_sessions":
-        result = await account(GetAuthorizationsRequest())
-        rows = []
-        for item in result.authorizations:
-            rows.append(f"{item.device_model or 'Unknown device'} | {item.platform or 'Unknown platform'} | {item.system_version or ''} | current: {'yes' if item.current else 'no'} | last active: {item.date_active}")
-        return "\\n\\n".join(rows) or "No active sessions were returned."
     return "I couldn't identify that request. Please describe it in ordinary language."
 
 
@@ -355,18 +569,28 @@ async def execute_confirmed(item):
     if kind == "send":
         await account.send_message(item["target"], item["text"])
         return "Message sent."
+    if kind == "reply":
+        await account.send_message(item["target"], item["text"], reply_to=item["message_id"])
+        return "Reply sent."
     if kind == "edit":
-        await account.edit_message(item["target"], item["id"], item["text"])
+        await account.edit_message(item["target"], item["message_id"], item["text"])
         return "Your message was edited."
     if kind == "delete":
-        await account.delete_messages(item["target"], [item["id"]], revoke=True)
+        await account.delete_messages(item["target"], [item["message_id"]], revoke=True)
         return "Delete request completed where Telegram permits."
     if kind == "forward":
-        await account.forward_messages(item["target"], item["id"], item["source"])
+        await account.forward_messages(item["target"], item["message_id"], item["source"])
         return "Message forwarded."
     if kind == "join":
-        await account.join_channel(item["target"])
+        await account(JoinChannelRequest(item["target"]))
         return "Join request completed."
+    if kind == "leave":
+        entity = item["target"]
+        if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
+            await account(LeaveChannelRequest(entity))
+        else:
+            await account.delete_dialog(entity)
+        return "You left the selected conversation."
     if kind == "block_user":
         await account(BlockRequest(item["target"]))
         return "User blocked."
@@ -374,35 +598,103 @@ async def execute_confirmed(item):
         await account(UnblockRequest(item["target"]))
         return "User unblocked."
     if kind == "pin_message":
-        await account(UpdatePinnedMessageRequest(item["target"], item["id"], silent=False))
+        await account.pin_message(item["target"], item["message_id"])
         return "Message pinned where Telegram permits."
     if kind == "unpin_message":
-        await account(UpdatePinnedMessageRequest(item["target"], item["id"], unpin=True))
+        await account.unpin_message(item["target"], item["message_id"])
         return "Message unpinned where Telegram permits."
+    if kind in ("set_reaction", "clear_reaction"):
+        reactions = [ReactionEmoji(emoticon=item["reaction"])] if kind == "set_reaction" else []
+        await account(SendReactionRequest(peer=item["target"], msg_id=item["message_id"], reaction=reactions))
+        return "Reaction updated."
+    if kind == "mute":
+        await account.update_notify_settings(item["target"], InputPeerNotifySettings(mute_until=item["mute_until"]))
+        return "Chat muted."
+    if kind == "unmute":
+        await account.update_notify_settings(item["target"], InputPeerNotifySettings(mute_until=0))
+        return "Chat unmuted."
     if kind == "set_profile":
         me = await account.get_me()
+        full = await account(functions.users.GetFullUserRequest(me))
         await account(UpdateProfileRequest(
             first_name=item["first_name"] or me.first_name or "",
             last_name=item["last_name"] if item["last_name"] else (me.last_name or ""),
-            about=item["about"] if item["about"] else (getattr(me, "about", "") or "")
+            about=item["about"] if item["about"] else (getattr(full.full_user, "about", "") or "")
         ))
         return "Profile updated."
     if kind == "set_username":
         await account(UpdateUsernameRequest(item["username"]))
         return "Username updated."
-    if kind == "leave":
-        await account.delete_dialog(item["target"])
-        return "You left the selected conversation."
+    if kind == "delete_profile_photo":
+        photos = await account.get_profile_photos("me", limit=1)
+        if photos:
+            await account(functions.photos.DeletePhotosRequest(id=[photos[0]]))
+        return "Profile photo deleted."
+    if kind == "set_profile_photo":
+        path = item["path"]
+        await account(functions.photos.UploadProfilePhotoRequest(file=await account.upload_file(path)))
+        return "Profile photo updated."
+    if kind == "revoke_session":
+        await account(ResetAuthorizationRequest(hash=item["session_hash"]))
+        return "Session termination request completed."
     if kind == "save_contact":
-        request = InputPhoneContact(
-            client_id=0, phone=item["phone"],
-            first_name=item["first_name"], last_name=item["last_name"]
-        )
+        request = InputPhoneContact(client_id=0, phone=item["phone"],
+                                    first_name=item["first_name"], last_name=item["last_name"])
         result = await account(ImportContactsRequest([request]))
-        return "Contact saved." if result.users else "Telegram did not add that number. It may not be registered or available."
+        return "Contact saved." if result.users else "Telegram did not add that number."
+    if kind == "delete_contact":
+        await account(DeleteContactsRequest(id=[item["target"]]))
+        return "Contact removed."
+    if kind == "rename_contact":
+        await account(EditContactRequest(id=item["target"],
+                                         first_name=item["first_name"],
+                                         last_name=item["last_name"]))
+        return "Contact name updated."
     if kind == "send_media":
         await account.send_file(item["target"], item["path"], caption=item.get("caption", ""))
         return "Media sent."
+    if kind == "add_member":
+        entity, member = item["target"], item["member"]
+        if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
+            await account(InviteToChannelRequest(entity, [member]))
+        else:
+            await account(AddChatUserRequest(entity, member, fwd_limit=50))
+        return "Member added where Telegram permissions allow."
+    if kind == "remove_member":
+        entity, member = item["target"], item["member"]
+        if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
+            await account(EditBannedRequest(entity, member, ChatBannedRights(until_date=None, view_messages=True)))
+        else:
+            await account(DeleteChatUserRequest(entity, member))
+        return "Member removed where Telegram permissions allow."
+    if kind == "promote_admin":
+        rights = ChatAdminRights(
+            change_info=True, post_messages=True, edit_messages=True, delete_messages=True,
+            ban_users=True, invite_users=True, pin_messages=True, add_admins=False,
+            manage_call=True, anonymous=False, manage_topics=True
+        )
+        await account(EditAdminRequest(item["target"], item["member"], rights, rank="Admin"))
+        return "Admin promotion request completed where permissions allow."
+    if kind == "set_chat_title":
+        entity = item["target"]
+        if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
+            await account(EditTitleRequest(entity, item["title"]))
+        else:
+            await account(EditChatTitleRequest(entity, item["title"]))
+        return "Chat title updated."
+    if kind == "set_chat_about":
+        await account(EditAboutRequest(item["target"], item["about"]))
+        return "Chat description updated where Telegram permits."
+    if kind in ("create_group", "create_channel"):
+        if kind == "create_channel":
+            result = await account(CreateChannelRequest(title=item["title"], about=item["about"],
+                                                        broadcast=True, megagroup=False))
+            return f"Channel created: {display_name(result.chats[0])}"
+        if not item["member"]:
+            return "To create a Telegram group, provide at least one existing Telegram username or contact."
+        member = await resolve(item["member"])
+        result = await account(CreateChatRequest(users=[member], title=item["title"]))
+        return f"Group created: {display_name(result.chats[0])}"
     return "No action was performed."
 
 
@@ -416,15 +708,18 @@ async def process_scheduled():
                     (now,)
                 ).fetchall()
                 for row in rows:
-                    db.execute("UPDATE scheduled SET status='processing' WHERE id=?", (row["id"],))
+                    db.execute("UPDATE scheduled SET status='processing' WHERE id=? AND status='pending'", (row["id"],))
                     db.commit()
                     try:
-                        entity = await account.get_entity(int(row["peer"]))
+                        peer = row["peer"]
+                        entity = await account.get_entity(peer if peer.startswith("@") else int(peer))
                         await account.send_message(entity, row["message"])
                         db.execute("UPDATE scheduled SET status='sent' WHERE id=?", (row["id"],))
-                    except Exception:
+                        log_action("scheduled_send", peer, "sent")
+                    except Exception as exc:
                         log.exception("Scheduled message %s failed", row["id"])
                         db.execute("UPDATE scheduled SET status='failed' WHERE id=?", (row["id"],))
+                        log_action("scheduled_send", row["peer"], str(exc))
                     db.commit()
         except Exception:
             log.exception("Scheduler loop error")
@@ -433,64 +728,120 @@ async def process_scheduled():
 
 async def inbound_auto_reply(event):
     try:
-        if event.out or not event.raw_text:
+        if event.out or not event.raw_text or event.is_private is False and event.is_group is False:
             return
-        text = event.raw_text.casefold()
-        rules = db.execute("SELECT keyword,reply FROM auto_replies WHERE enabled=1 ORDER BY id").fetchall()
-        for rule in rules:
-            if rule["keyword"] in text:
+        peer = str(event.chat_id)
+        rows = db.execute(
+            "SELECT * FROM auto_replies WHERE enabled=1 ORDER BY id"
+        ).fetchall()
+        seen = db.execute("SELECT 1 FROM auto_reply_seen WHERE peer=?", (peer,)).fetchone()
+        if not seen:
+            db.execute("INSERT OR IGNORE INTO auto_reply_seen(peer,first_seen) VALUES(?,?)",
+                       (peer, datetime.now(timezone.utc).isoformat()))
+            db.commit()
+        for rule in rows:
+            if rule["peer"] and rule["peer"].casefold() not in (peer.casefold(), str(getattr(event.chat, "username", "")).casefold()):
+                continue
+            if rule["first_only"] and seen:
+                continue
+            if rule["keyword"] in event.raw_text.casefold():
                 await event.respond(rule["reply"])
                 break
     except Exception:
         log.exception("Automatic reply failed")
 
 
+async def download_attachment(message, context):
+    attachment = message.effective_attachment
+    file_obj = await attachment.get_file()
+    file_size = getattr(file_obj, "file_size", None)
+    if file_size and file_size > MAX_UPLOAD:
+        raise ValueError("That file is too large for this assistant's upload limit.")
+    suffix = os.path.splitext(file_obj.file_path or "")[1] or ".bin"
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    handle.close()
+    try:
+        await file_obj.download_to_drive(handle.name)
+        return handle.name
+    except Exception:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+        raise
+
+
 async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global pending
     user = update.effective_user
     message = update.effective_message
+    if not message:
+        return
     if not user or user.id != OWNER_ID:
         await message.reply_text("Unauthorized user.")
         return
-    if not message:
-        return
-    if pending and pending.get("kind") == "await_media":
-        if not (message.photo or message.document or message.video or message.audio):
-            await message.reply_text("Please attach a photo, document, video or audio file, or say cancel.")
+
+    if pending and pending.get("kind") in ("await_media", "await_profile_photo"):
+        if not (message.photo or message.document or message.video or message.audio or message.voice):
+            if (message.text or "").strip().casefold() == "cancel":
+                pending = None
+                await message.reply_text("Cancelled. Nothing was changed.")
+            else:
+                await message.reply_text("Please attach the requested media, or say cancel.")
             return
         item = pending
         pending = None
+        path = None
         try:
-            file_obj = await message.effective_attachment.get_file()
-            suffix = os.path.splitext(file_obj.file_path or "")[1] or ".bin"
-            handle = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-            handle.close()
-            await file_obj.download_to_drive(handle.name)
-            pending = {"kind": "send_media", "target": item["target"],
-                       "caption": item["caption"], "path": handle.name}
-            await message.reply_text("Media received. Confirm sending it? Reply yes or no.")
+            path = await download_attachment(message, context)
+            if item["kind"] == "await_media":
+                set_pending("send_media", target=item["target"], caption=item["caption"], path=path)
+                await message.reply_text("Media received. Confirm sending it? Reply yes or no.")
+            else:
+                set_pending("set_profile_photo", path=path)
+                await message.reply_text("Photo received. Confirm setting it as your Telegram profile photo? Reply yes or no.")
         except Exception as exc:
             pending = None
             await message.reply_text(f"Could not receive that media: {str(exc)[:200]}")
         return
-    text = (message.text or message.caption or "").strip()
-    if not text:
-        return
-    if pending and text.casefold() in ("cancel", "no", "n"):
+
+    text_value = (message.text or message.caption or "").strip()
+    if not text_value:
+        # Voice notes are transcribed by Groq, never sent to a third-party provider.
+        if message.voice or message.audio:
+            path = None
+            try:
+                path = await download_attachment(message, context)
+                text_value = await groq_transcribe(path)
+                await message.reply_text("Voice understood: " + text_value[:1500])
+            except Exception as exc:
+                await message.reply_text(f"Could not transcribe that voice message: {str(exc)[:200]}")
+                return
+            finally:
+                if path:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+        else:
+            return
+
+    if pending and text_value.casefold() in ("cancel", "no", "n"):
         item = pending
         pending = None
-        if item.get("kind") == "send_media" and item.get("path"):
+        if item.get("path"):
             try:
                 os.unlink(item["path"])
             except OSError:
                 pass
         await message.reply_text("Cancelled. Nothing was changed.")
         return
-    if pending and text.casefold() in ("yes", "confirm", "y"):
+    if pending and text_value.casefold() in ("yes", "confirm", "y"):
         item = pending
         pending = None
         try:
             result = await execute_confirmed(item)
+            log_action(item["kind"], getattr(item.get("target"), "id", ""), result)
             await message.reply_text(result)
         except Exception as exc:
             log.exception("Confirmed action failed")
@@ -502,14 +853,14 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 except OSError:
                     pass
         return
-    if pending and pending.get("kind") not in ("await_media", "send_media"):
+    if pending:
         await message.reply_text("Please confirm the pending action with yes or cancel it before starting another request.")
         return
     if account is None or not account.is_connected() or not await account.is_user_authorized():
-        await message.reply_text("Your personal Telegram account is not connected. Authorize it securely on your own trusted device and store its session privately in EthioDeploy.")
+        await message.reply_text("Your personal Telegram account is not connected. Keep its session private and configure it in EthioDeploy.")
         return
     try:
-        result = await run_action(await groq_intent(text))
+        result = await run_action(await groq_intent(text_value))
         await message.reply_text(str(result)[:4000])
     except Exception as exc:
         log.exception("Request failed")
@@ -521,7 +872,9 @@ async def health(request):
     return web.json_response({
         "ok": True,
         "personal_account_connected": bool(account and account.is_connected()),
-        "groq_configured": bool(GROQ_API_KEY)
+        "groq_configured": bool(GROQ_API_KEY),
+        "features": ["messaging", "contacts", "groups", "channels", "media",
+                     "reactions", "profile", "sessions", "scheduling", "auto_replies"]
     })
 
 
@@ -529,7 +882,9 @@ async def main():
     global account
     if not BOT_TOKEN:
         raise RuntimeError("Set BOT_TOKEN in EthioDeploy.")
-    if TG_API_ID and TG_API_HASH and TG_SESSION:
+    if not (TG_API_ID and TG_API_HASH and TG_SESSION):
+        log.error("Personal Telegram session is not configured.")
+    else:
         account = TelegramClient(StringSession(TG_SESSION), TG_API_ID, TG_API_HASH)
         await account.connect()
         if await account.is_user_authorized():
@@ -540,7 +895,7 @@ async def main():
             account = None
             log.error("Telegram session is not authorized; account actions are disabled.")
     bot = Application.builder().token(BOT_TOKEN).build()
-    # No slash-command handlers. Owner communicates in ordinary language.
+    # No slash-command menu: owner uses ordinary natural-language messages.
     bot.add_handler(MessageHandler(filters.ALL, handle_owner_message))
     server = web.Application()
     server.router.add_get("/", health)
@@ -566,4 +921,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    from telethon import functions
     asyncio.run(main())
