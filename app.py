@@ -304,6 +304,172 @@ def set_pending(kind, **values):
     pending = {"kind": kind, **values}
 
 
+
+async def extended_run_action(obj):
+    action = str(obj.get("action", ""))
+    target = obj.get("target", "")
+    if action in ("poll_results", "close_poll"):
+        entity = await resolve(target)
+        message = await find_message(entity, obj)
+        if not getattr(getattr(message, "media", None), "poll", None):
+            return "That message is not a poll."
+        if action == "poll_results":
+            poll = message.media.poll
+            rows = [f"Question: {poll.poll.question}"]
+            rows.extend(f"{a.text} | option={a.option.hex()}" for a in poll.poll.answers)
+            results = getattr(message.media, "results", None)
+            if results:
+                rows.append(f"Total voters: {getattr(results, 'total_voters', 0)}")
+                rows.extend(f"Vote count: {getattr(x, 'voters', 0)}" for x in getattr(results, "results", []))
+            return "\n".join(rows)
+        set_pending("close_poll", target=entity, message_id=message.id)
+        return "Confirm closing this poll? Reply yes or no."
+    if action == "send_album":
+        entity = await resolve(target)
+        set_pending("await_album", target=entity, paths=[], caption=str(obj.get("text", "")))
+        return "Send at least two photo/video files one by one. Say done when finished, or cancel."
+    if action == "send_sticker":
+        entity = await resolve(target)
+        set_pending("await_media", target=entity, caption="", media_mode="sticker")
+        return "Attach the sticker file to send."
+    if action == "join_requests":
+        entity = await resolve(target)
+        cls = getattr(functions.channels, "GetParticipantsRequest", None)
+        flt = getattr(types, "ChannelParticipantsRequests", None)
+        if not cls or not flt:
+            return "Join-request listing is not supported by the installed Telethon version."
+        result = await account(cls(channel=entity, filter=flt(), offset=0, limit=100, hash=0))
+        users = {u.id:u for u in getattr(result, "users", [])}
+        return "\n\n".join(f"{display_name(users[p.user_id])} | ID {p.user_id}" for p in getattr(result, "participants", []) if p.user_id in users) or "No pending join requests."
+    if action in ("approve_join_request", "decline_join_request"):
+        entity, member = await resolve(target), await resolve(obj.get("member"))
+        set_pending(action, target=entity, member=member)
+        return f"Confirm {action.replace('_join_request','').replace('_',' ')} for {display_name(member)}? Reply yes or no."
+    if action == "set_chat_photo":
+        entity = await resolve(target)
+        if not is_group_or_channel(entity) or not has_admin_right(entity, "change_info"):
+            return "Your account needs change-info permission."
+        set_pending("await_chat_photo", target=entity)
+        return "Attach the new group/channel photo."
+    if action == "set_hidden_prehistory":
+        entity = await resolve(target)
+        if not getattr(entity, "megagroup", False) or not has_admin_right(entity, "change_info"):
+            return "This requires a supergroup where your account has change-info permission."
+        enabled = str(obj.get("enabled", "true")).casefold() in ("true","yes","on","1","hidden")
+        set_pending("set_hidden_prehistory", target=entity, enabled=enabled)
+        return f"Confirm setting hidden prehistory to {enabled}? Reply yes or no."
+    if action == "set_discussion_group":
+        channel, group = await resolve(target), await resolve(obj.get("discussion_group"))
+        if not getattr(channel, "broadcast", False) or not getattr(group, "megagroup", False):
+            return "Select a broadcast channel and a supergroup."
+        if not has_admin_right(channel, "change_info") or not has_admin_right(group, "change_info"):
+            return "Your account needs change-info permission in both chats."
+        set_pending("set_discussion_group", target=channel, discussion_group=group)
+        return "Confirm linking this discussion group? Reply yes or no."
+    if action == "set_allowed_reactions":
+        entity = await resolve(target)
+        mode = str(obj.get("reaction_mode", "all")).casefold()
+        values = obj.get("reactions") or []
+        if isinstance(values, str): values = [x for x in values.split() if x]
+        if mode not in ("all","none","some") or (mode == "some" and not values):
+            return "Use reaction_mode all, none, or some; provide emoji for some."
+        set_pending("set_allowed_reactions", target=entity, reaction_mode=mode, reactions=values)
+        return "Confirm changing allowed reactions? Reply yes or no."
+    if action == "set_default_permissions":
+        entity = await resolve(target)
+        if not is_group_or_channel(entity) or not has_admin_right(entity, "ban_users"):
+            return "Your account needs member-restriction permission."
+        keys = ("send_messages","send_media","send_stickers","send_polls","embed_links","invite_users","pin_messages","change_info")
+        rights = {k:bool(obj.get(k, True)) for k in keys}
+        set_pending("set_default_permissions", target=entity, rights=rights)
+        return "Confirm changing default member permissions? Reply yes or no."
+    if action == "set_privacy_exception":
+        key = str(obj.get("privacy_key","last_seen")).casefold()
+        mode = str(obj.get("exception_mode","allow")).casefold()
+        if key not in ("phone_number","last_seen","profile_photo","bio","calls","forwards","groups") or mode not in ("allow","disallow"):
+            return "Specify a supported privacy_key and exception_mode allow/disallow."
+        entity = await resolve(obj.get("member", target))
+        set_pending("set_privacy_exception", target=entity, privacy_key=key, exception_mode=mode)
+        return f"Confirm adding {display_name(entity)} to the {mode} privacy exceptions? Reply yes or no."
+    if action == "list_message_reactions":
+        entity = await resolve(target)
+        message = await find_message(entity, obj)
+        results = getattr(getattr(message, "reactions", None), "results", []) or []
+        return "\n".join(f"{getattr(getattr(x,'reaction',None),'emoticon','custom')}: {getattr(x,'count',0)}" for x in results) or "No reactions shown."
+    if action in ("save_draft","clear_draft"):
+        entity = await resolve(target)
+        text_value = str(obj.get("text","")) if action == "save_draft" else ""
+        if action == "save_draft" and not text_value.strip(): return "What text should I save as a draft?"
+        set_pending(action, target=entity, text=text_value)
+        return "Confirm saving/clearing this chat draft? Reply yes or no."
+    return None
+
+
+async def extended_execute_confirmed(item):
+    kind = item["kind"]
+    if kind == "send_album":
+        paths = item.get("paths") or []
+        if len(paths) < 2: raise ValueError("An album requires at least two media files.")
+        await account.send_file(item["target"], paths, caption=item.get("caption",""))
+        return f"Album sent ({len(paths)} files)."
+    if kind == "close_poll":
+        await account(functions.messages.StopPollRequest(peer=item["target"], msg_id=item["message_id"]))
+        return "Poll closed."
+    if kind in ("approve_join_request","decline_join_request"):
+        cls = getattr(functions.channels,"HideChatJoinRequestRequest",None)
+        if cls is None: raise RuntimeError("Join-request decisions are unavailable in this Telethon version.")
+        await account(cls(channel=item["target"], participant=item["member"], approved=(kind=="approve_join_request")))
+        return "Join request processed."
+    if kind == "set_chat_photo":
+        uploaded = await account.upload_file(item["path"])
+        entity = item["target"]
+        photo = types.InputChatUploadedPhoto(file=uploaded)
+        if getattr(entity,"broadcast",False) or getattr(entity,"megagroup",False):
+            await account(functions.channels.EditPhotoRequest(channel=entity, photo=photo))
+        else:
+            await account(functions.messages.EditChatPhotoRequest(chat_id=entity, photo=photo))
+        return "Chat photo updated."
+    if kind == "set_hidden_prehistory":
+        cls = getattr(functions.channels,"TogglePreHistoryHiddenRequest",None)
+        if cls is None: raise RuntimeError("Prehistory setting is unavailable in this Telethon version.")
+        await account(cls(channel=item["target"], enabled=item["enabled"]))
+        return "Prehistory visibility updated."
+    if kind == "set_discussion_group":
+        cls = getattr(functions.channels,"SetDiscussionGroupRequest",None)
+        if cls is None: raise RuntimeError("Discussion-group linking is unavailable in this Telethon version.")
+        await account(cls(broadcast=item["target"], group=item["discussion_group"]))
+        return "Discussion group linked."
+    if kind == "set_allowed_reactions":
+        cls = getattr(functions.messages,"SetChatAvailableReactionsRequest",None) or getattr(functions.channels,"SetAvailableReactionsRequest",None)
+        if cls is None: raise RuntimeError("Allowed-reaction settings are unavailable in this Telethon version.")
+        mode = item["reaction_mode"]
+        available = types.ChatReactionsAll() if mode=="all" else types.ChatReactionsNone() if mode=="none" else types.ChatReactionsSome(reactions=[types.ReactionEmoji(emoticon=x) for x in item["reactions"]])
+        await account(cls(peer=item["target"], available_reactions=available))
+        return "Allowed reactions updated."
+    if kind == "set_default_permissions":
+        cls = getattr(functions.messages,"EditChatDefaultBannedRightsRequest",None)
+        if cls is None: raise RuntimeError("Default-permission editing is unavailable in this Telethon version.")
+        r=item["rights"]
+        banned=types.ChatBannedRights(until_date=None, send_messages=not r["send_messages"], send_media=not r["send_media"], send_stickers=not r["send_stickers"], send_gifs=not r["send_stickers"], send_games=not r["send_stickers"], send_inline=not r["send_stickers"], send_polls=not r["send_polls"], embed_links=not r["embed_links"], invite_users=not r["invite_users"], pin_messages=not r["pin_messages"], change_info=not r["change_info"])
+        await account(cls(peer=item["target"], banned_rights=banned))
+        return "Default member permissions updated."
+    if kind == "set_privacy_exception":
+        key_map={"phone_number":types.InputPrivacyKeyPhoneNumber,"last_seen":types.InputPrivacyKeyStatusTimestamp,"profile_photo":types.InputPrivacyKeyProfilePhoto,"bio":types.InputPrivacyKeyAbout,"calls":types.InputPrivacyKeyPhoneCall,"forwards":types.InputPrivacyKeyForwards,"groups":types.InputPrivacyKeyChatInvite}
+        user=await account.get_input_entity(item["target"])
+        allow=getattr(types,"InputPrivacyValueAllowUsers",None); deny=getattr(types,"InputPrivacyValueDisallowUsers",None)
+        if not allow or not deny: raise RuntimeError("Per-user privacy exceptions are unavailable in this Telethon version.")
+        key=key_map[item["privacy_key"]]()
+        current=await account(functions.account.GetPrivacyRequest(key=key))
+        base=[x for x in current.rules if type(x).__name__ not in ("PrivacyValueAllowUsers","PrivacyValueDisallowUsers")]
+        extra=allow(users=[user]) if item["exception_mode"]=="allow" else deny(users=[user])
+        await account(functions.account.SetPrivacyRequest(key=key,rules=base+[extra]))
+        return "Privacy exception updated."
+    if kind in ("save_draft","clear_draft"):
+        await account(functions.messages.SaveDraftRequest(peer=item["target"], message=item.get("text",""), no_webpage=True, entities=[]))
+        return "Draft saved." if kind=="save_draft" else "Draft cleared."
+    return None
+
+
 async def run_action(obj):
     action = str(obj.get("action", ""))
     target_text = obj.get("target", "")
@@ -1002,6 +1168,9 @@ async def run_action(obj):
         cur = db.execute("UPDATE auto_replies SET enabled=? WHERE id=?", (enabled, rid))
         db.commit()
         return ("Automatic reply enabled." if enabled else "Automatic reply disabled.") if cur.rowcount else "I couldn't find that rule."
+    extra = await extended_run_action(obj)
+    if extra is not None:
+        return extra
     return "I couldn't identify that request. Please describe it in ordinary language."
 
 
@@ -1263,6 +1432,9 @@ async def execute_confirmed(item):
         member = await resolve(item["member"])
         result = await account(functions.messages.CreateChatRequest(users=[member], title=item["title"]))
         return f"Group created: {display_name(result.chats[0])}"
+    extra = await extended_execute_confirmed(item)
+    if extra is not None:
+        return extra
     return "No action was performed."
 
 
