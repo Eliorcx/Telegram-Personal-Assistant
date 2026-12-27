@@ -8,9 +8,9 @@ An owner-only natural-language controller for the owner's **actual personal Tele
 - **Messaging:** send text and media, reply, edit your own messages, delete, forward, pin/unpin, reactions, Saved Messages, drafts, mark read, archive/unarchive, mute/unmute, join/leave.
 - **Groups and channels:** create groups and broadcast channels, list participants, invite/remove members, promote admins, change titles/descriptions, create invite links, publish by sending messages to channels.
 - **Account profile:** view profile, change name/bio/username, download/set/delete profile photo, list active sessions, request termination of another session.
-- **Automation:** one-time scheduled messages, list/cancel schedules, keyword auto-replies, first-message-only replies, and optional per-chat rules.
+- **Automation:** persistent rules monitor incoming messages and channel posts across all joined groups/channels by default; rules can match any listed phrase, require all listed phrases, require a number, or match an exact message; optional per-chat scope, first-matching-message-per-chat mode, reply-to-original behavior, duplicate protection, and cooldowns. Rules can be listed, edited, enabled, disabled, or deleted. One-time scheduled messages can also be listed/cancelled.
 - **Media:** send supported files, download media on the service, and transcribe voice/audio using Groq's transcription endpoint.
-- **Operations:** SQLite persistence, action log, health endpoint, owner-only access, and pending-action cleanup after confirmation or failure.
+- **Operations:** SQLite persistence, action log, account usage statistics, custom-folder listing, sticker-pack listing, health endpoint, owner-only access, and pending-action cleanup after confirmation or failure.
 
 ## Important boundaries
 
@@ -45,3 +45,10 @@ The voice transcription feature uses Groq's speech-to-text endpoint. Image under
 EthioDeploy should install `requirements.txt` and start the service using `Procfile` (`python app.py`). Health check: `/health`.
 
 A deployment restart is required after changing GitHub code. A successful GitHub commit does not itself mean the EthioDeploy service has deployed or connected to Telegram.
+
+
+## Automation behavior and limits
+
+Automation runs only for incoming messages/posts in groups and channels the personal account has joined and can currently access. It does not grant access to private or unjoined spaces, and Telegram may prevent replies in broadcast channels or restricted chats. Linked discussion comments are seen only when Telegram delivers them to the account as messages in an accessible discussion group. A default per-rule cooldown is applied to reduce repeated posting; the minimum configurable cooldown is 30 seconds. The first-only setting means the first message that actually matches that rule in each chat, not simply the first message ever seen in the chat.
+
+Folder and sticker-pack commands currently provide read/list access. Creating or editing Telegram folders and managing individual sticker contents are not represented as completed features.
