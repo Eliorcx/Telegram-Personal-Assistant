@@ -41,8 +41,12 @@ account: Optional[TelegramClient] = None
 pending = None
 login_task = None
 web_login_task = None
-web_login_state = {"status": "idle", "approval_url": "", "message": ""}
+web_login_state = {"status": "idle", "message": ""}
 web_login_client = None
+web_login_phone = ""
+web_login_phone_code_hash = ""
+web_login_attempts = {}
+web_login_lock = asyncio.Lock()
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
@@ -2250,97 +2254,206 @@ def _web_link_authorized(request):
 async def web_link_page(request):
     return web.Response(text="""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Telegram Account Connection</title>
+<title>Connect Telegram</title>
 <style>
-:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#10131b;color:#f4f5f7;font:16px system-ui,sans-serif;padding:20px}
-main{width:min(100%,430px);background:#1b2130;border:1px solid #30394c;border-radius:18px;padding:26px;box-shadow:0 18px 55px #0006}
-h1{font-size:24px;margin:0 0 8px}p{color:#b8c1d2;line-height:1.5}
-label{display:block;margin:20px 0 7px;font-size:14px;color:#d7deea}
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#10131b;color:#f4f5f7;font:16px system-ui,sans-serif;padding:18px}
+main{width:min(100%,440px);background:#1b2130;border:1px solid #30394c;border-radius:18px;padding:25px;box-shadow:0 18px 55px #0006}
+h1{font-size:25px;margin:0 0 8px}p{color:#b8c1d2;line-height:1.5}label{display:block;margin:18px 0 7px;font-size:14px;color:#d7deea}
 input{width:100%;padding:13px;border-radius:10px;border:1px solid #46516a;background:#111722;color:white;font-size:16px}
-button,a.action{display:block;width:100%;margin-top:14px;padding:13px;border:0;border-radius:10px;background:#637cf6;color:white;text-align:center;text-decoration:none;font-weight:700;font-size:16px;cursor:pointer}
-button:disabled{opacity:.55;cursor:wait}.muted{font-size:13px;color:#9ca8bb}.status{margin-top:18px;padding:13px;border-radius:10px;background:#111722;white-space:pre-wrap;overflow-wrap:anywhere}
+button{display:block;width:100%;margin-top:14px;padding:13px;border:0;border-radius:10px;background:#637cf6;color:white;font-weight:700;font-size:16px;cursor:pointer}
+button:disabled{opacity:.55;cursor:wait}.muted{font-size:12px;color:#9ca8bb}.status{margin-top:17px;padding:13px;border-radius:10px;background:#111722;white-space:pre-wrap;overflow-wrap:anywhere;min-height:44px}
+.step[hidden]{display:none}.secondary{background:#343e53}
 </style></head><body><main>
 <h1>Connect Telegram</h1>
-<p>Securely link your personal Telegram account to your assistant using Telegram's official login approval.</p>
-<label for="access">Website access key</label>
-<input id="access" type="password" autocomplete="current-password" placeholder="Enter your linking access key">
-<button id="connect">Connect</button>
-<div id="status" class="status" role="status">Not connected.</div>
-<a id="approve" class="action" hidden target="_blank" rel="noopener noreferrer">Approve in Telegram</a>
-<p class="muted">This page never asks for your Telegram login code or two-step verification password. Approve only a login you started yourself. Approval links expire after five minutes.</p>
+<p>Sign in to your own Telegram account to connect it to your personal assistant.</p>
+<section id="stepAccess">
+<label for="access">Website access key</label><input id="access" type="password" autocomplete="current-password" placeholder="Your website access key">
+<label for="phone">Telegram phone number</label><input id="phone" type="tel" autocomplete="tel" placeholder="+2348012345678">
+<button id="start">Continue</button>
+</section>
+<section id="stepCode" class="step" hidden>
+<label for="code">Telegram login code</label><input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="Enter the code Telegram sent you">
+<button id="submitCode">Verify code</button>
+<button id="backCode" class="secondary">Start over</button>
+</section>
+<section id="stepPassword" class="step" hidden>
+<label for="password">Telegram two-step verification password</label><input id="password" type="password" autocomplete="current-password" placeholder="Enter your Telegram password">
+<button id="submitPassword">Complete login</button>
+<button id="backPassword" class="secondary">Start over</button>
+</section>
+<div id="status" class="status" role="status">Ready to connect.</div>
+<p class="muted">Your code and password are sent only to this application backend for Telegram's official MTProto sign-in. They are not saved in the database or written to logs. Never enter them on a website you do not control. Use HTTPS and keep your website access key private.</p>
 </main><script>
-const key=document.getElementById('access'),btn=document.getElementById('connect'),statusBox=document.getElementById('status'),approve=document.getElementById('approve');
-let timer=null;
-async function call(path,method='GET'){const r=await fetch(path,{method,cache:'no-store',headers:{'Accept':'application/json','X-Link-Key':key.value,'Content-Type':'application/json'}});const raw=await r.text();let d;try{d=JSON.parse(raw)}catch(_){const hint=raw.trim().slice(0,180).replace(/\\s+/g,' ');throw new Error('The server returned a webpage instead of JSON (HTTP '+r.status+'). '+(hint.startsWith('<!DOCTYPE')||hint.startsWith('<html')?'The linking API route may not be active on this deployment.':'Response: '+hint))}if(!r.ok)throw new Error(d.error||('Request failed (HTTP '+r.status+')'));return d}
-btn.addEventListener('click',async()=>{clearInterval(timer);approve.hidden=true;btn.disabled=true;statusBox.textContent='Starting secure Telegram connection…';try{const d=await call('/api/link/start','POST');if(d.approval_url){approve.href=d.approval_url;approve.hidden=false;}statusBox.textContent=d.message||'Waiting for approval in Telegram…';timer=setInterval(async()=>{try{const st=await call('/api/link/status');statusBox.textContent=st.message||st.status;if(st.status==='connected'||st.status==='error'||st.status==='expired'){clearInterval(timer);btn.disabled=false;}}catch(e){clearInterval(timer);statusBox.textContent=e.message;btn.disabled=false;}},2000);}catch(e){statusBox.textContent=e.message;btn.disabled=false;}});
+const $=id=>document.getElementById(id);
+let accessKey='';
+async function api(path,payload={}){const r=await fetch(path,{method:'POST',cache:'no-store',headers:{'Accept':'application/json','Content-Type':'application/json','X-Link-Key':accessKey},body:JSON.stringify(payload)});const raw=await r.text();let d;try{d=JSON.parse(raw)}catch(e){throw new Error('Server returned an invalid response (HTTP '+r.status+'). Check the deployment logs and API route.')}if(!r.ok)throw new Error(d.error||('Request failed (HTTP '+r.status+')'));return d}
+function show(step,message){$('stepAccess').hidden=step!=='access';$('stepCode').hidden=step!=='code';$('stepPassword').hidden=step!=='password';$('status').textContent=message||''}
+function busy(id,on){$(id).disabled=on}
+$('start').onclick=async()=>{accessKey=$('access').value.trim();const phone=$('phone').value.trim();if(!accessKey||!phone){$('status').textContent='Enter your website access key and phone number.';return}busy('start',true);$('status').textContent='Requesting a Telegram login code…';try{const d=await api('/api/link/start',{phone});show('code',d.message||'Enter the code Telegram sent you.')}catch(e){$('status').textContent=e.message}finally{busy('start',false)}};
+$('submitCode').onclick=async()=>{const code=$('code').value.trim();if(!code){$('status').textContent='Enter the login code.';return}busy('submitCode',true);$('status').textContent='Verifying your Telegram code…';try{const d=await api('/api/link/code',{code});if(d.status==='password_required'){show('password',d.message)}else{show('access',d.message||'Telegram account connected successfully.')}}catch(e){$('status').textContent=e.message}finally{busy('submitCode',false)}};
+$('submitPassword').onclick=async()=>{const password=$('password').value;if(!password){$('status').textContent='Enter your two-step verification password.';return}busy('submitPassword',true);$('status').textContent='Completing Telegram sign-in…';try{const d=await api('/api/link/password',{password});$('password').value='';show('access',d.message||'Telegram account connected successfully.')}catch(e){$('password').value='';$('status').textContent=e.message}finally{busy('submitPassword',false)}};
+async function reset(){try{await api('/api/link/cancel',{})}catch(e){}$('code').value='';$('password').value='';show('access','Login cancelled. You can start again.')}
+$('backCode').onclick=reset;$('backPassword').onclick=reset;
 </script></body></html>""", content_type="text/html")
 
 
+def _web_link_authorized(request):
+    configured = os.getenv("LINKING_ACCESS_KEY", "")
+    supplied = request.headers.get("X-Link-Key", "")
+    return bool(configured and supplied and hmac.compare_digest(configured, supplied))
+
+
+def _web_rate_limited(request):
+    now = datetime.now(timezone.utc).timestamp()
+    ip = request.remote or "unknown"
+    recent = [t for t in web_login_attempts.get(ip, []) if now - t < 600]
+    web_login_attempts[ip] = recent
+    if len(recent) >= 8:
+        return True
+    recent.append(now)
+    return False
+
+
+def _web_json_error(message, status=400):
+    return web.json_response({"status": "error", "error": message}, status=status,
+                             headers={"Cache-Control": "no-store"})
+
+
+async def _complete_web_login(client):
+    global account, web_login_client, web_login_state, web_login_phone, web_login_phone_code_hash
+    if not await client.is_user_authorized():
+        raise RuntimeError("Telegram has not authorized this login.")
+    session_string = client.session.save()
+    save_linked_session(session_string)
+    if account and account is not client:
+        try:
+            await account.disconnect()
+        except Exception:
+            pass
+    account = client
+    account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
+    account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
+    me = await account.get_me()
+    web_login_client = None
+    web_login_phone = ""
+    web_login_phone_code_hash = ""
+    web_login_state = {"status": "connected", "message": "Connected successfully as " + display_name(me) + ". Your assistant is ready."}
+    log.info("Personal Telegram account linked successfully through website login.")
+
+
 async def web_link_start(request):
-    global web_login_task, web_login_client, web_login_state, account
+    global web_login_client, web_login_phone, web_login_phone_code_hash, web_login_state
     if not _web_link_authorized(request):
-        return web.json_response({"error": "Enter the correct website access key."}, status=401)
+        return _web_json_error("Enter the correct website access key.", 401)
+    if _web_rate_limited(request):
+        return _web_json_error("Too many login attempts. Wait ten minutes before trying again.", 429)
     if not (TG_API_ID and TG_API_HASH):
-        return web.json_response({"error": "Telegram API settings are missing or invalid. Check API_ID and API_HASH."}, status=503)
+        return _web_json_error("Telegram API ID or API Hash is missing. Check EthioDeploy environment variables.", 503)
     if account and account.is_connected() and await account.is_user_authorized():
-        return web.json_response({"status": "connected", "message": "Connected successfully."})
-    if web_login_task and not web_login_task.done():
-        return web.json_response({"status": web_login_state["status"], "approval_url": web_login_state["approval_url"], "message": web_login_state["message"]})
-    if login_task and not login_task.done():
-        return web.json_response({"error": "A bot-based account-linking request is already active. Let it expire before starting website linking."}, status=409)
-    client = TelegramClient(StringSession(), TG_API_ID, TG_API_HASH)
+        return web.json_response({"status": "connected", "message": "Your Telegram account is already connected."},
+                                 headers={"Cache-Control": "no-store"})
     try:
-        await client.connect()
-        qr_login = await client.qr_login()
-        web_login_client = client
-        web_login_state = {"status": "waiting", "approval_url": qr_login.url, "message": "Tap “Approve in Telegram”, then approve this login in your official Telegram app."}
-        web_login_task = asyncio.create_task(_finish_web_qr_login(client, qr_login))
-        return web.json_response(web_login_state)
-    except Exception as exc:
-        log.exception("Website QR account linking could not start")
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-        web_login_state = {"status": "error", "approval_url": "", "message": "Telegram rejected the API settings or could not start login. Check the API ID and matching API Hash."}
-        return web.json_response({"error": web_login_state["message"]}, status=502)
-
-
-async def _finish_web_qr_login(client, qr_login):
-    global account, web_login_state, web_login_client
-    try:
-        await qr_login.wait(timeout=300)
-        if not await client.is_user_authorized():
-            raise RuntimeError("Telegram did not authorize this login.")
-        save_linked_session(client.session.save())
-        account = client
-        account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
-        account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
-        web_login_state = {"status": "connected", "approval_url": "", "message": "Connected successfully. Return to your Telegram assistant bot."}
-        log.info("Personal Telegram account linked successfully through website.")
-    except SessionPasswordNeededError:
-        web_login_state = {"status": "error", "approval_url": "", "message": "Telegram requires an additional verification step that this QR flow cannot complete. No account was linked. Do not enter your password on this website."}
-        await client.disconnect()
-    except asyncio.TimeoutError:
-        web_login_state = {"status": "expired", "approval_url": "", "message": "The approval request expired. Start again to create a new one."}
-        await client.disconnect()
+        data = await request.json()
+        phone = re.sub(r"[\\s()-]", "", str(data.get("phone", "")))
     except Exception:
-        log.exception("Website QR account linking failed")
-        web_login_state = {"status": "error", "approval_url": "", "message": "Account linking failed. Check the deployment logs; no session was saved."}
+        return _web_json_error("Enter a valid international phone number.")
+    if not re.fullmatch(r"\\+\\d{7,16}", phone):
+        return _web_json_error("Enter your phone number in international format, including + and country code.")
+    async with web_login_lock:
+        if web_login_client:
+            try:
+                await web_login_client.disconnect()
+            except Exception:
+                pass
+            web_login_client = None
+        client = TelegramClient(StringSession(), TG_API_ID, TG_API_HASH)
         try:
-            await client.disconnect()
+            await client.connect()
+            sent = await client.send_code_request(phone)
+            web_login_client = client
+            web_login_phone = phone
+            web_login_phone_code_hash = sent.phone_code_hash
+            web_login_state = {"status": "code_required", "message": "Telegram sent a login code. Check the official Telegram app or SMS and enter the code here."}
+            return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+        except Exception as exc:
+            log.warning("Website Telegram code request failed (%s).", type(exc).__name__)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return _web_json_error("Telegram could not send a login code. Check the phone number and try again later.", 502)
+
+
+async def web_link_code(request):
+    global web_login_client, web_login_state
+    if not _web_link_authorized(request):
+        return _web_json_error("Enter the correct website access key.", 401)
+    if _web_rate_limited(request):
+        return _web_json_error("Too many login attempts. Wait ten minutes before trying again.", 429)
+    if not web_login_client or not web_login_phone_code_hash:
+        return _web_json_error("No active login request. Start again with your phone number.", 409)
+    try:
+        data = await request.json()
+        code = re.sub(r"\\s+", "", str(data.get("code", "")))
+        if not re.fullmatch(r"\\d{4,8}", code):
+            return _web_json_error("Enter the numeric code Telegram sent you.")
+        await web_login_client.sign_in(phone=web_login_phone, code=code,
+                                       phone_code_hash=web_login_phone_code_hash)
+        await _complete_web_login(web_login_client)
+        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+    except SessionPasswordNeededError:
+        web_login_state = {"status": "password_required", "message": "Telegram requires your two-step verification password to finish signing in."}
+        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        log.warning("Website Telegram code verification failed (%s).", type(exc).__name__)
+        return _web_json_error("Telegram did not accept that code. Check it and try again, or restart login.", 400)
+
+
+async def web_link_password(request):
+    global web_login_client
+    if not _web_link_authorized(request):
+        return _web_json_error("Enter the correct website access key.", 401)
+    if _web_rate_limited(request):
+        return _web_json_error("Too many login attempts. Wait ten minutes before trying again.", 429)
+    if not web_login_client:
+        return _web_json_error("No active login request. Start again with your phone number.", 409)
+    try:
+        data = await request.json()
+        password = str(data.get("password", ""))
+        if not password or len(password) > 1024:
+            return _web_json_error("Enter your Telegram two-step verification password.")
+        await web_login_client.sign_in(password=password)
+        await _complete_web_login(web_login_client)
+        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        log.warning("Website Telegram password verification failed (%s).", type(exc).__name__)
+        return _web_json_error("Telegram did not accept that password. Check it and try again.", 400)
+
+
+async def web_link_cancel(request):
+    global web_login_client, web_login_phone, web_login_phone_code_hash
+    if not _web_link_authorized(request):
+        return _web_json_error("Enter the correct website access key.", 401)
+    if web_login_client:
+        try:
+            await web_login_client.disconnect()
         except Exception:
             pass
-    finally:
-        web_login_client = None
+    web_login_client = None
+    web_login_phone = ""
+    web_login_phone_code_hash = ""
+    return web.json_response({"status": "cancelled", "message": "Login cancelled."},
+                             headers={"Cache-Control": "no-store"})
 
 
 async def web_link_status(request):
     if not _web_link_authorized(request):
-        return web.json_response({"error": "Enter the correct website access key."}, status=401)
+        return _web_json_error("Enter the correct website access key.", 401)
     if account and account.is_connected() and await account.is_user_authorized():
-        return web.json_response({"status": "connected", "message": "Connected successfully."})
-    return web.json_response(web_login_state)
+        me = await account.get_me()
+        return web.json_response({"status": "connected", "message": "Connected as " + display_name(me) + "."},
+                                 headers={"Cache-Control": "no-store"})
+    return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
 
 
 async def health(request):
@@ -2380,6 +2493,9 @@ async def main():
     server.router.add_get("/", web_link_page)
     server.router.add_get("/health", health)
     server.router.add_post("/api/link/start", web_link_start)
+    server.router.add_post("/api/link/code", web_link_code)
+    server.router.add_post("/api/link/password", web_link_password)
+    server.router.add_post("/api/link/cancel", web_link_cancel)
     server.router.add_get("/api/link/status", web_link_status)
     runner = web.AppRunner(server)
     await runner.setup()
