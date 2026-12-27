@@ -841,6 +841,31 @@ async def run_action(obj):
         set_pending("set_chat_about", target=entity, about=value)
         return f"Confirm changing the description of {display_name(entity)}? Reply yes or no."
 
+    if action == "unblock_user" and not str(target_text or "").strip():
+        blocked_result = await account(functions.contacts.GetBlockedRequest(offset=0, limit=100))
+        blocked_users = {u.id: u for u in getattr(blocked_result, "users", [])}
+        blocked = []
+        for row in getattr(blocked_result, "blocked", []):
+            user_id = getattr(getattr(row, "peer", None), "user_id", None)
+            if user_id and user_id in blocked_users:
+                blocked.append(blocked_users[user_id])
+        if not blocked:
+            return "You have no blocked users in the list Telegram returned."
+        last_block = db.execute(
+            "SELECT target FROM action_log WHERE action='block_user' AND result LIKE 'User blocked%' AND target<>'' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        previous = next((u for u in blocked if last_block and str(u.id) == str(last_block["target"])), None)
+        if previous:
+            set_pending("unblock_user", target=previous)
+            return f"Would you like me to unblock {display_name(previous)}? Reply yes or no."
+        if len(blocked) == 1:
+            set_pending("unblock_user", target=blocked[0])
+            return f"Would you like me to unblock {display_name(blocked[0])}? Reply yes or no."
+        set_pending("select_unblock_user", candidates=blocked)
+        return "Who would you like to unblock? Reply with a number or exact name:\n\n" + "\n\n".join(
+            f"{i}. {display_name(u)} | ID: {u.id}" for i, u in enumerate(blocked, 1)
+        )
+
     if action in ("send", "send_media", "send_voice", "send_video_note", "send_gif", "send_poll", "send_location", "send_contact", "vote_poll", "reply", "edit", "delete", "forward",
                   "pin_message", "unpin_message", "set_reaction", "clear_reaction",
                   "block_user", "unblock_user",
@@ -878,8 +903,14 @@ async def run_action(obj):
             return "\n\n".join(rows) or "Your Saved Messages are empty."
         if action == "send":
             text_value = str(obj.get("text", "")).strip()
+            if entity is None:
+                set_pending("await_send_target", text=text_value,
+                            topic_id=int(obj.get("topic_id") or 0))
+                return "Who should I send the message to? Send a @username or Telegram chat link."
             if not text_value:
-                return "What message should I send?"
+                set_pending("await_send_text", target=entity,
+                            topic_id=int(obj.get("topic_id") or 0))
+                return f"What message should I send to {display_name(entity)}?"
             set_pending("send", target=entity, text=text_value,
                         topic_id=int(obj.get("topic_id") or 0))
             return f"Confirm sending to {display_name(entity)}:\n\n{text_value}\n\nReply yes or no."
@@ -2054,6 +2085,64 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             f"to {display_name(item['target'])}?\\n\\n{item['text']}\\n\\nReply yes or no.")
         return
 
+    if pending and pending.get("kind") == "select_unblock_user":
+        choice = (message.text or "").strip()
+        if choice.casefold() == "cancel":
+            clear_pending()
+            await message.reply_text("Unblock cancelled.")
+            return
+        candidates = pending.get("candidates", [])
+        selected = None
+        if choice.isdigit() and 1 <= int(choice) <= len(candidates):
+            selected = candidates[int(choice) - 1]
+        else:
+            matches = [u for u in candidates if choice.casefold() == display_name(u).casefold()
+                       or (getattr(u, "username", None) and choice.casefold() == "@" + u.username.casefold())]
+            if len(matches) == 1:
+                selected = matches[0]
+        if selected is None:
+            await message.reply_text("I couldn't identify that blocked user. Reply with a listed number or exact name, or say cancel.")
+            return
+        clear_pending()
+        set_pending("unblock_user", target=selected)
+        await message.reply_text(f"Would you like me to unblock {display_name(selected)}? Reply yes or no.")
+        return
+
+    if pending and pending.get("kind") == "await_send_target":
+        value = (message.text or "").strip()
+        if value.casefold() == "cancel":
+            clear_pending()
+            await message.reply_text("Send cancelled.")
+            return
+        try:
+            entity = await resolve(value)
+            item = dict(pending)
+            clear_pending()
+            if item.get("text"):
+                set_pending("send", target=entity, text=item["text"], topic_id=int(item.get("topic_id") or 0))
+                await message.reply_text(f"Confirm sending to {display_name(entity)}:\n\n{item['text']}\n\nReply yes or no.")
+            else:
+                set_pending("await_send_text", target=entity, topic_id=int(item.get("topic_id") or 0))
+                await message.reply_text(f"What message should I send to {display_name(entity)}?")
+        except Exception as exc:
+            await message.reply_text(f"I couldn't identify that chat: {str(exc)[:200]}. Send a valid username or link, or say cancel.")
+        return
+
+    if pending and pending.get("kind") == "await_send_text":
+        value = (message.text or message.caption or "").strip()
+        if value.casefold() == "cancel":
+            clear_pending()
+            await message.reply_text("Send cancelled.")
+            return
+        if not value:
+            await message.reply_text("Please send the message text, or say cancel.")
+            return
+        item = dict(pending)
+        clear_pending()
+        set_pending("send", target=item["target"], text=value, topic_id=int(item.get("topic_id") or 0))
+        await message.reply_text(f"Confirm sending to {display_name(item['target'])}:\n\n{value}\n\nReply yes or no.")
+        return
+
     if pending and pending.get("kind") == "select_admin_chat":
         if (text_value := (message.text or "").strip()).casefold() == "cancel":
             clear_pending()
@@ -2392,7 +2481,7 @@ async def web_link_start(request):
     if not (TG_API_ID and TG_API_HASH):
         return _web_json_error("Telegram API ID or API Hash is missing. Check EthioDeploy environment variables.", 503)
     if account and account.is_connected() and await account.is_user_authorized():
-        return web.json_response({"status": "connected", "message": "Your Telegram account is already connected."},
+        return web.json_response({"status": "connected", "message": "Your existing Telegram account is already connected. Its current session will be kept."},
                                  headers={"Cache-Control": "no-store"})
     try:
         data = await request.json()
