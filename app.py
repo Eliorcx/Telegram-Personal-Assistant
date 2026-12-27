@@ -305,7 +305,7 @@ async def run_action(obj):
             for f in getattr(result, "filters", [])) or "No custom folders were returned."
     if action == "list_stickers":
         result = await account(functions.messages.GetAllStickersRequest(hash=0))
-        return "\\n\\n".join(
+        return "\n\n".join(
             f"{getattr(s, 'title', 'Sticker pack')} | {getattr(s, 'short_name', '')}"
             for s in getattr(result, "sets", [])[:100]) or "No sticker packs were returned."
     if action == "list_blocked":
@@ -318,7 +318,7 @@ async def run_action(obj):
             if user:
                 rows.append(f"{display_name(user)} | ID: {user.id}" +
                             (f" | @{user.username}" if user.username else ""))
-        return "\\n\\n".join(rows) or "No blocked users were returned."
+        return "\n\n".join(rows) or "No blocked users were returned."
     if action == "chat_info":
         entity = await resolve(target_text)
         info = [f"Name: {display_name(entity)}", f"Telegram ID: {entity.id}",
@@ -336,7 +336,7 @@ async def run_action(obj):
                 break
         if hasattr(entity, "participants_count"):
             info.append(f"Members/subscribers: {entity.participants_count}")
-        return "\\n".join(info)
+        return "\n".join(info)
     if action == "profile":
         me = await account.get_me()
         full = await account(functions.users.GetFullUserRequest(me))
@@ -521,11 +521,11 @@ async def run_action(obj):
                     entity, filter=types.ChannelParticipantsAdmins(), limit=200):
                 rows.append(f"{display_name(person)} | ID: {person.id}" +
                             (f" | @{person.username}" if person.username else ""))
-            return "\\n\\n".join(rows) or "No administrators returned, or Telegram does not expose this list."
+            return "\n\n".join(rows) or "No administrators returned, or Telegram does not expose this list."
         if action == "pinned_messages":
             messages = await account.get_messages(
                 entity, limit=100, filter=types.InputMessagesFilterPinned())
-            return "\\n\\n".join(format_message(m) for m in reversed(messages)) or "No pinned messages found."
+            return "\n\n".join(format_message(m) for m in reversed(messages)) or "No pinned messages found."
         if action == "message_link":
             message = await find_message(entity, obj)
             username = getattr(entity, "username", None)
