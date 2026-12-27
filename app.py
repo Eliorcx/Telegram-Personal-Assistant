@@ -2351,6 +2351,28 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         # wait for the language model, keeping routine chat navigation responsive.
         normalized = re.sub(r"[^a-z0-9@+ ]+", " ", text_value.casefold())
         normalized = " ".join(normalized.split())
+
+        # Direct parser for the common "anyone who says X in GROUP, reply Y"
+        # automation request. This avoids misclassifying rule creation as a
+        # one-off reply workflow and keeps the rule setup in one turn.
+        auto_match = re.match(
+            r"^(?:any\s*body|anybody|anyone)\s+that\s+(?:say|says)\s+(.+?)\s+here\s+(https?://t\.me/\S+|@\w+)\s+reply\s+(.+)$",
+            text_value, re.IGNORECASE
+        )
+        if auto_match:
+            trigger_text = auto_match.group(1).strip()
+            group_target = auto_match.group(2).strip().rstrip(".,")
+            reply_text = auto_match.group(3).strip()
+            result = await run_action({
+                "action": "add_auto_reply",
+                "target": group_target,
+                "keyword": trigger_text.casefold(),
+                "triggers_any": [trigger_text.casefold()],
+                "text": reply_text
+            })
+            await message.reply_text(str(result)[:4000])
+            return
+
         quick_action = None
         if normalized in ("randomly select one", "random select one", "pick one randomly", "choose one randomly"):
             if last_group_scan:
@@ -2565,24 +2587,5 @@ async def web_link_code(request):
         return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
     except SessionPasswordNeededError:
         web_login_state = {"status": "password_required", "message": "Telegram requires your two-step verification password to finish signing in."}
-        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
-    except Exception as exc:
-        log.warning("Website Telegram code verification failed (%s).", type(exc).__name__)
-        return _web_json_error("Telegram did not accept that code. Check it and try again, or restart login.", 400)
-
-
-async def web_link_password(request):
-    global web_login_client
-    if _web_rate_limited(request):
-        return _web_json_error("Too many login attempts. Wait ten minutes before trying again.", 429)
-    if not web_login_client:
-        return _web_json_error("No active login request. Start again with your phone number.", 409)
-    try:
-        data = await request.json()
-        password = str(data.get("password", ""))
-        if not password or len(password) > 1024:
-            return _web_json_error("Enter your Telegram two-step verification password.")
-        await web_login_client.sign_in(password=password)
-        await _complete_web_login(web_login_client)
         return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
     except Exception as exc:
