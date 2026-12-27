@@ -2352,6 +2352,32 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         normalized = re.sub(r"[^a-z0-9@+ ]+", " ", text_value.casefold())
         normalized = " ".join(normalized.split())
 
+        # Fast deterministic routes for common account actions. These avoid
+        # a round-trip to Groq for simple, unambiguous requests.
+        if normalized in ("unblock", "unblock user", "unblock someone"):
+            result = await run_action({"action": "unblock_user"})
+            await message.reply_text(str(result)[:4000])
+            return
+        if normalized in ("show blocked users", "list blocked users", "my blocked users"):
+            result = await run_action({"action": "list_blocked"})
+            await message.reply_text(str(result)[:4000])
+            return
+        if normalized in ("scan all my groups", "scan all groups", "show all my groups"):
+            result = await run_action({"action": "list_groups"})
+            await message.reply_text(str(result)[:4000])
+            return
+        direct_send = re.match(
+            r"^(?:send|message)\s+(?:a\s+)?message\s+to\s+(@[a-z0-9_]+|https?://t\.me/\S+)(?:\s+(?:saying|with message)\s+(.+))?$",
+            text_value, re.IGNORECASE
+        )
+        if direct_send:
+            result = await run_action({
+                "action": "send", "target": direct_send.group(1),
+                "text": (direct_send.group(2) or "").strip()
+            })
+            await message.reply_text(str(result)[:4000])
+            return
+
         # Direct parser for the common "anyone who says X in GROUP, reply Y"
         # automation request. This avoids misclassifying rule creation as a
         # one-off reply workflow and keeps the rule setup in one turn.
@@ -2578,14 +2604,3 @@ async def web_link_code(request):
         return _web_json_error("No active login request. Start again with your phone number.", 409)
     try:
         data = await request.json()
-        code = re.sub(r"\s+", "", str(data.get("code", "")))
-        if not re.fullmatch(r"\d{4,8}", code):
-            return _web_json_error("Enter the numeric code Telegram sent you.")
-        await web_login_client.sign_in(phone=web_login_phone, code=code,
-                                       phone_code_hash=web_login_phone_code_hash)
-        await _complete_web_login(web_login_client)
-        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
-    except SessionPasswordNeededError:
-        web_login_state = {"status": "password_required", "message": "Telegram requires your two-step verification password to finish signing in."}
-        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
-    except Exception as exc:
