@@ -1,52 +1,47 @@
 # Telegram Personal Assistant
 
-Owner-only Telegram assistant controlled through ordinary natural-language messages. It uses **Groq** to interpret requests and Telethon to access the separately authorized personal Telegram account.
+An owner-only natural-language controller for the owner's **actual personal Telegram account**. Groq interprets ordinary-language instructions; Telethon executes supported actions through the separately authorized user-account session. This is not limited to Telegram Bot API capabilities.
 
-## No saved commands
+## What is included
 
-The bot does not register slash-command handlers or a command menu. The owner writes requests in normal language.
+- **Chats and contacts:** list all/private/group/channel dialogs, recent chats, saved contacts, import/remove/rename contacts, chat history, global or per-chat search.
+- **Messaging:** send text and media, reply, edit your own messages, delete, forward, pin/unpin, reactions, Saved Messages, drafts, mark read, archive/unarchive, mute/unmute, join/leave.
+- **Groups and channels:** create groups and broadcast channels, list participants, invite/remove members, promote admins, change titles/descriptions, create invite links, publish by sending messages to channels.
+- **Account profile:** view profile, change name/bio/username, download/set/delete profile photo, list active sessions, request termination of another session.
+- **Automation:** one-time scheduled messages, list/cancel schedules, keyword auto-replies, first-message-only replies, and optional per-chat rules.
+- **Media:** send supported files, download media on the service, and transcribe voice/audio using Groq's transcription endpoint.
+- **Operations:** SQLite persistence, action log, health endpoint, owner-only access, and pending-action cleanup after confirmation or failure.
 
-Examples:
-- "Send John a message saying I'll call him later."
-- "Show me all my chats."
-- "Show my groups."
-- "Show my saved contacts."
-- "Show my recent conversations."
-- "Show my conversation with John."
-- "Find messages containing the meeting address."
-- "Edit the message I sent saying I'll be late."
-- "Delete the message I sent yesterday."
-- "Forward that message to the family group."
-- "Archive my chat with John."
-- "Show my Telegram profile."
+## Important boundaries
 
-Outbound and destructive actions ask for a yes/no confirmation. The bot only responds to the configured owner; other users receive exactly `Unauthorized user.`.
+Telegram does not expose every feature of its official apps through the public API. Some features depend on Telegram's current API layer, account type, region, chat permissions, or administrator rights. Examples of features not guaranteed here include every privacy/2FA control, stories, secret chats, some call features, some premium-only functions, and certain client-interface-only settings. This project does not claim that every screen in the Telegram app can be remotely controlled.
 
-## Current implementation
+Group/channel administration requires the personal account to have the necessary rights. Telegram can reject actions because of permissions, flood limits, privacy settings, or account restrictions. Outbound, destructive, and account-changing operations request confirmation.
 
-The code currently handles natural-language requests for sending messages, listing chats/groups/channels, contacts, recent chats, message history and search, profile details, editing/deleting messages sent by the account, forwarding, archiving/unarchiving, and marking chats unread.
+The voice transcription feature uses Groq's speech-to-text endpoint. Image understanding and generated voice replies are not advertised as implemented.
 
-Telegram permissions, privacy settings, rate limits, and API restrictions still apply. Some requests may require clarification when a name or message cannot be uniquely identified.
+## Owner access and credentials
 
-## Required EthioDeploy environment variables
+- Only the configured owner Telegram ID can control the assistant. Other users receive exactly `Unauthorized user.`.
+- The owner communicates in normal language; no slash-command menu is registered.
+- Groq is the only AI provider. Default model: `openai/gpt-oss-20b` served through Groq.
+- The assistant never asks for Telegram login codes or 2FA passwords in chat.
+- Create the Telethon StringSession on a trusted device and store it only as a private EthioDeploy environment variable. Never commit it to GitHub or send it in messages.
 
-Set these privately in EthioDeploy. Do not commit secrets to GitHub.
+## EthioDeploy environment variables
 
-- `BOT_TOKEN` — Telegram bot token from BotFather.
-- `OWNER_TELEGRAM_ID` — owner's numeric Telegram ID (default in code: `6939310373`).
-- `GROQ_API_KEY` — API key for Groq.
-- `GROQ_MODEL` — Groq model name (default: `openai/gpt-oss-20b`).
-- `TELEGRAM_API_ID` — Telegram API ID from `my.telegram.org`.
-- `TELEGRAM_API_HASH` — Telegram API hash from `my.telegram.org`.
-- `TELEGRAM_SESSION` — authorized Telethon StringSession for the owner's personal account.
+- `BOT_TOKEN` — assistant bot token.
+- `OWNER_TELEGRAM_ID` — owner numeric ID (default: `6939310373`).
+- `GROQ_API_KEY` — Groq API key.
+- `GROQ_MODEL` — Groq chat model (default: `openai/gpt-oss-20b`).
+- `GROQ_STT_MODEL` — Groq transcription model (default: `whisper-large-v3-turbo`).
+- `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` — credentials from Telegram's developer portal.
+- `TELEGRAM_SESSION` — authorized Telethon StringSession, kept private.
+- `ASSISTANT_DB` — SQLite database path (use persistent storage if the host supports it).
 - `PORT` — hosting port (usually `3000`).
-
-## Personal-account authorization
-
-The bot deliberately does not collect login codes or two-step verification passwords in Telegram chat. The personal-account session must be created separately on a trusted device and then stored as a private EthioDeploy environment variable. Never put the session string in this repository or send it to anyone.
 
 ## Deploy
 
-EthioDeploy should install `requirements.txt` and start the service using the `Procfile` command: `python app.py`.
+EthioDeploy should install `requirements.txt` and start the service using `Procfile` (`python app.py`). Health check: `/health`.
 
-Health check: `/health`.
+A deployment restart is required after changing GitHub code. A successful GitHub commit does not itself mean the EthioDeploy service has deployed or connected to Telegram.
