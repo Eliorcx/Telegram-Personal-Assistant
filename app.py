@@ -546,20 +546,28 @@ async def run_action(obj):
         set_pending("delete_profile_photo")
         return "Confirm deleting your current Telegram profile photo? Reply yes or no."
 
-    # Channel/group identity settings use a permission-filtered picker.
-    # The account never offers chats where it lacks change_info.
-    if action in ("set_chat_title", "set_chat_about"):
-        chats = await eligible_admin_chats("change_info")
+    # Permission-aware selection for every implemented group/channel admin action.
+    required_right = {
+        "set_chat_title": "change_info", "set_chat_about": "change_info",
+        "add_member": "invite_users", "invite_link": "invite_users",
+        "remove_member": "ban_users", "restrict_member": "ban_users",
+        "unrestrict_member": "ban_users", "promote_admin": "add_admins",
+    }.get(action)
+    if required_right:
         if target_text:
             entity = await resolve(target_text)
-            if not is_group_or_channel(entity) or not has_admin_right(entity, "change_info"):
-                return "Your account does not have permission to change information in that group or channel."
+            if not is_group_or_channel(entity) or not has_admin_right(entity, required_right):
+                return f"Your account does not have the '{required_right}' permission in that group or channel."
         else:
+            chats = await eligible_admin_chats(required_right)
             if not chats:
-                return "I couldn't find any groups or channels where your account has permission to change information."
-            set_pending("select_admin_chat", action=action, candidates=chats)
-            label = "new name" if action == "set_chat_title" else "new description"
-            return "Choose the group or channel to update. Only chats where your account has permission are shown:\\n\\n" + admin_chat_choices(chats) + "\\n\\nReply with the number or exact chat name. Say cancel to stop."
+                return f"I couldn't find any groups or channels where your account has the '{required_right}' permission."
+            set_pending("select_admin_chat", action=action, candidates=chats, original_obj=obj)
+            return (f"Choose the group or channel for this action. Only chats where your account has the '{required_right}' permission are shown:\\n\\n" +
+                    admin_chat_choices(chats) + "\\n\\nReply with the number or exact chat name. Say cancel to stop.")
+
+    # Name and description changes ask for the new value after chat selection.
+    if action in ("set_chat_title", "set_chat_about"):
         if action == "set_chat_title":
             value = str(obj.get("text", obj.get("group_title", obj.get("channel_title", "")))).strip()
             if not value:
@@ -1236,12 +1244,22 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             return
         pending = None
         action = item["action"]
-        if action == "set_chat_title":
+        if action in ("set_chat_title", "set_chat_about"):
             set_pending("await_admin_value", action=action, target=selected)
-            await message.reply_text(f"What new name should I set for {display_name(selected)}?")
-        else:
-            set_pending("await_admin_value", action=action, target=selected)
-            await message.reply_text(f"What new description should I set for {display_name(selected)}?")
+            if action == "set_chat_title":
+                await message.reply_text(f"What new name should I set for {display_name(selected)}?")
+            else:
+                await message.reply_text(f"What new description should I set for {display_name(selected)}?")
+            return
+        original_obj = dict(item.get("original_obj") or {})
+        original_obj["action"] = action
+        original_obj["target"] = str(peer_key(selected))
+        try:
+            result = await run_action(original_obj)
+            await message.reply_text(str(result)[:4000])
+        except Exception as exc:
+            pending = None
+            await message.reply_text(f"That action could not continue: {str(exc)[:250]}")
         return
 
     if pending and pending.get("kind") == "await_admin_value":
