@@ -2245,12 +2245,6 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 
-def _web_link_authorized(request):
-    configured = os.getenv("LINKING_ACCESS_KEY", "")
-    supplied = request.headers.get("X-Link-Key", "")
-    return bool(configured and supplied and hmac.compare_digest(configured, supplied))
-
-
 async def web_link_page(request):
     return web.Response(text="""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2266,8 +2260,7 @@ button:disabled{opacity:.55;cursor:wait}.muted{font-size:12px;color:#9ca8bb}.sta
 </style></head><body><main>
 <h1>Connect Telegram</h1>
 <p>Sign in to your own Telegram account to connect it to your personal assistant.</p>
-<section id="stepAccess">
-<label for="access">Website access key</label><input id="access" type="password" autocomplete="current-password" placeholder="Your website access key">
+<section id="stepPhone">
 <label for="phone">Telegram phone number</label><input id="phone" type="tel" autocomplete="tel" placeholder="+2348012345678">
 <button id="start">Continue</button>
 </section>
@@ -2282,25 +2275,18 @@ button:disabled{opacity:.55;cursor:wait}.muted{font-size:12px;color:#9ca8bb}.sta
 <button id="backPassword" class="secondary">Start over</button>
 </section>
 <div id="status" class="status" role="status">Ready to connect.</div>
-<p class="muted">Your code and password are sent only to this application backend for Telegram's official MTProto sign-in. They are not saved in the database or written to logs. Never enter them on a website you do not control. Use HTTPS and keep your website access key private.</p>
+<p class="muted">Your Telegram login code and optional two-step verification password are sent to this application backend only to complete Telegram's official sign-in. They are not saved in the database or written to logs. Only enter them on your own trusted website.</p>
 </main><script>
 const $=id=>document.getElementById(id);
-let accessKey='';
-async function api(path,payload={}){const r=await fetch(path,{method:'POST',cache:'no-store',headers:{'Accept':'application/json','Content-Type':'application/json','X-Link-Key':accessKey},body:JSON.stringify(payload)});const raw=await r.text();let d;try{d=JSON.parse(raw)}catch(e){throw new Error('Server returned an invalid response (HTTP '+r.status+'). Check the deployment logs and API route.')}if(!r.ok)throw new Error(d.error||('Request failed (HTTP '+r.status+')'));return d}
-function show(step,message){$('stepAccess').hidden=step!=='access';$('stepCode').hidden=step!=='code';$('stepPassword').hidden=step!=='password';$('status').textContent=message||''}
+async function api(path,payload={}){const r=await fetch(path,{method:'POST',cache:'no-store',headers:{'Accept':'application/json','Content-Type':'application/json'},body:JSON.stringify(payload)});const raw=await r.text();let d;try{d=JSON.parse(raw)}catch(e){throw new Error('Server returned an invalid response (HTTP '+r.status+'). Check the deployment logs and API route.')}if(!r.ok)throw new Error(d.error||('Request failed (HTTP '+r.status+')'));return d}
+function show(step,message){$('stepPhone').hidden=step!=='phone';$('stepCode').hidden=step!=='code';$('stepPassword').hidden=step!=='password';$('status').textContent=message||''}
 function busy(id,on){$(id).disabled=on}
-$('start').onclick=async()=>{accessKey=$('access').value.trim();const phone=$('phone').value.trim();if(!accessKey||!phone){$('status').textContent='Enter your website access key and phone number.';return}busy('start',true);$('status').textContent='Requesting a Telegram login code…';try{const d=await api('/api/link/start',{phone});show('code',d.message||'Enter the code Telegram sent you.')}catch(e){$('status').textContent=e.message}finally{busy('start',false)}};
-$('submitCode').onclick=async()=>{const code=$('code').value.trim();if(!code){$('status').textContent='Enter the login code.';return}busy('submitCode',true);$('status').textContent='Verifying your Telegram code…';try{const d=await api('/api/link/code',{code});if(d.status==='password_required'){show('password',d.message)}else{show('access',d.message||'Telegram account connected successfully.')}}catch(e){$('status').textContent=e.message}finally{busy('submitCode',false)}};
-$('submitPassword').onclick=async()=>{const password=$('password').value;if(!password){$('status').textContent='Enter your two-step verification password.';return}busy('submitPassword',true);$('status').textContent='Completing Telegram sign-in…';try{const d=await api('/api/link/password',{password});$('password').value='';show('access',d.message||'Telegram account connected successfully.')}catch(e){$('password').value='';$('status').textContent=e.message}finally{busy('submitPassword',false)}};
-async function reset(){try{await api('/api/link/cancel',{})}catch(e){}$('code').value='';$('password').value='';show('access','Login cancelled. You can start again.')}
+$('start').onclick=async()=>{const phone=$('phone').value.trim();if(!phone){$('status').textContent='Enter your Telegram phone number.';return}busy('start',true);$('status').textContent='Requesting a Telegram login code…';try{const d=await api('/api/link/start',{phone});show('code',d.message||'Enter the code Telegram sent you.')}catch(e){$('status').textContent=e.message}finally{busy('start',false)}};
+$('submitCode').onclick=async()=>{const code=$('code').value.trim();if(!code){$('status').textContent='Enter the login code.';return}busy('submitCode',true);$('status').textContent='Verifying your Telegram code…';try{const d=await api('/api/link/code',{code});if(d.status==='password_required'){show('password',d.message)}else{show('phone',d.message||'Telegram account connected successfully.')}}catch(e){$('status').textContent=e.message}finally{busy('submitCode',false)}};
+$('submitPassword').onclick=async()=>{const password=$('password').value;if(!password){$('status').textContent='Enter your two-step verification password.';return}busy('submitPassword',true);$('status').textContent='Completing Telegram sign-in…';try{const d=await api('/api/link/password',{password});$('password').value='';show('phone',d.message||'Telegram account connected successfully.')}catch(e){$('password').value='';$('status').textContent=e.message}finally{busy('submitPassword',false)}};
+async function reset(){try{await api('/api/link/cancel',{})}catch(e){}$('code').value='';$('password').value='';show('phone','Login cancelled. You can start again.')}
 $('backCode').onclick=reset;$('backPassword').onclick=reset;
 </script></body></html>""", content_type="text/html")
-
-
-def _web_link_authorized(request):
-    configured = os.getenv("LINKING_ACCESS_KEY", "")
-    supplied = request.headers.get("X-Link-Key", "")
-    return bool(configured and supplied and hmac.compare_digest(configured, supplied))
 
 
 def _web_rate_limited(request):
@@ -2343,8 +2329,6 @@ async def _complete_web_login(client):
 
 async def web_link_start(request):
     global web_login_client, web_login_phone, web_login_phone_code_hash, web_login_state
-    if not _web_link_authorized(request):
-        return _web_json_error("Enter the correct website access key.", 401)
     if _web_rate_limited(request):
         return _web_json_error("Too many login attempts. Wait ten minutes before trying again.", 429)
     if not (TG_API_ID and TG_API_HASH):
@@ -2386,8 +2370,6 @@ async def web_link_start(request):
 
 async def web_link_code(request):
     global web_login_client, web_login_state
-    if not _web_link_authorized(request):
-        return _web_json_error("Enter the correct website access key.", 401)
     if _web_rate_limited(request):
         return _web_json_error("Too many login attempts. Wait ten minutes before trying again.", 429)
     if not web_login_client or not web_login_phone_code_hash:
@@ -2411,8 +2393,6 @@ async def web_link_code(request):
 
 async def web_link_password(request):
     global web_login_client
-    if not _web_link_authorized(request):
-        return _web_json_error("Enter the correct website access key.", 401)
     if _web_rate_limited(request):
         return _web_json_error("Too many login attempts. Wait ten minutes before trying again.", 429)
     if not web_login_client:
@@ -2432,8 +2412,6 @@ async def web_link_password(request):
 
 async def web_link_cancel(request):
     global web_login_client, web_login_phone, web_login_phone_code_hash
-    if not _web_link_authorized(request):
-        return _web_json_error("Enter the correct website access key.", 401)
     if web_login_client:
         try:
             await web_login_client.disconnect()
@@ -2447,8 +2425,6 @@ async def web_link_cancel(request):
 
 
 async def web_link_status(request):
-    if not _web_link_authorized(request):
-        return _web_json_error("Enter the correct website access key.", 401)
     if account and account.is_connected() and await account.is_user_authorized():
         me = await account.get_me()
         return web.json_response({"status": "connected", "message": "Connected as " + display_name(me) + "."},
