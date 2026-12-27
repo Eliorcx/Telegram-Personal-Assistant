@@ -80,6 +80,7 @@ Allowed actions:
 chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chats,
 list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
 statistics, list_folders, list_stickers, list_blocked, chat_info, pinned_messages, list_admins, message_link,
+list_topics, create_topic, close_topic, reopen_topic, delete_topic_history,
 set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
 delete_profile_photo, history, search, send, send_media, reply, edit, delete, forward,
 pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
@@ -91,7 +92,7 @@ delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
 triggers_any,triggers_all,require_number,exact_match,cooldown_seconds,
-reaction,session_hash,member,group_title,channel_title,description,voice.
+reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
 ask a question. For send, reply, forward, media, group/channel administration, and
@@ -337,6 +338,17 @@ async def run_action(obj):
         if hasattr(entity, "participants_count"):
             info.append(f"Members/subscribers: {entity.participants_count}")
         return "\n".join(info)
+    if action == "list_topics":
+        entity = await resolve(target_text)
+        if not (getattr(entity, "megagroup", False) and getattr(entity, "forum", False)):
+            return "That group does not expose forum topics, or you do not have access to them."
+        result = await account(functions.channels.GetForumTopicsRequest(
+            channel=entity, offset_date=datetime.fromtimestamp(0, timezone.utc),
+            offset_id=0, offset_topic=0, limit=100, q=None))
+        rows = []
+        for topic in getattr(result, "topics", []):
+            rows.append(f"{topic.title} | Topic ID: {topic.id} | Root message: {topic.top_message} | {'closed' if getattr(topic, 'closed', False) else 'open'}")
+        return "\\n\\n".join(rows) or "No forum topics were returned."
     if action == "profile":
         me = await account.get_me()
         full = await account(functions.users.GetFullUserRequest(me))
@@ -413,13 +425,14 @@ async def run_action(obj):
                   "mark_unread", "archive", "unarchive", "add_member", "remove_member",
                   "promote_admin", "set_chat_title", "set_chat_about", "invite_link",
                   "list_participants", "list_admins", "pinned_messages", "message_link",
-                  "save_message", "draft"):
+                  "save_message", "draft", "create_topic", "close_topic", "reopen_topic", "delete_topic_history"):
         entity = await resolve(target_text) if target_text and action not in ("save_message",) else None
         if action == "send":
             text_value = str(obj.get("text", "")).strip()
             if not text_value:
                 return "What message should I send?"
-            set_pending("send", target=entity, text=text_value)
+            set_pending("send", target=entity, text=text_value,
+                        topic_id=int(obj.get("topic_id") or 0))
             return f"Confirm sending to {display_name(entity)}:\n\n{text_value}\n\nReply yes or no."
         if action == "send_media":
             set_pending("await_media", target=entity, caption=str(obj.get("text", "")))
@@ -429,7 +442,8 @@ async def run_action(obj):
             text_value = str(obj.get("text", "")).strip()
             if not text_value:
                 return "What should the reply say?"
-            set_pending("reply", target=entity, message_id=message.id, text=text_value)
+            set_pending("reply", target=entity, message_id=message.id, text=text_value,
+                        topic_id=int(obj.get("topic_id") or 0))
             return f"Confirm replying to message {message.id} in {display_name(entity)}? Reply yes or no."
         if action in ("edit", "delete", "forward", "pin_message", "unpin_message",
                       "set_reaction", "clear_reaction", "download_media"):
@@ -515,6 +529,25 @@ async def run_action(obj):
                 rows.append(f"{display_name(person)} | ID: {person.id}" +
                             (f" | @{person.username}" if person.username else ""))
             return "\n\n".join(rows) or "No participants returned, or Telegram does not allow listing them."
+        if action == "create_topic":
+            title = str(obj.get("topic_title", obj.get("text", ""))).strip()
+            if not title:
+                return "What should the new topic be called?"
+            if not (getattr(entity, "megagroup", False) and getattr(entity, "forum", False)):
+                return "Topics can only be created in a forum-enabled supergroup."
+            set_pending("create_topic", target=entity, topic_title=title)
+            return f"Confirm creating topic '{title}' in {display_name(entity)}? Reply yes or no."
+        if action in ("close_topic", "reopen_topic", "delete_topic_history"):
+            try:
+                topic_id = int(obj.get("topic_id") or obj.get("message_id") or 0)
+            except (TypeError, ValueError):
+                topic_id = 0
+            if topic_id <= 0:
+                return "Provide the topic ID shown by 'list topics'."
+            kind = action
+            verb = {"close_topic":"closing", "reopen_topic":"reopening", "delete_topic_history":"deleting the topic history for"}[kind]
+            set_pending(kind, target=entity, topic_id=topic_id)
+            return f"Confirm {verb} topic {topic_id} in {display_name(entity)}? Reply yes or no."
         if action == "list_admins":
             rows = []
             async for person in account.iter_participants(
@@ -643,10 +676,12 @@ async def run_action(obj):
 async def execute_confirmed(item):
     kind = item["kind"]
     if kind == "send":
-        await account.send_message(item["target"], item["text"])
+        kwargs = {"reply_to": item["topic_id"]} if item.get("topic_id") else {}
+        await account.send_message(item["target"], item["text"], **kwargs)
         return "Message sent."
     if kind == "reply":
-        await account.send_message(item["target"], item["text"], reply_to=item["message_id"])
+        reply_to = item.get("message_id") or item.get("topic_id")
+        await account.send_message(item["target"], item["text"], reply_to=reply_to)
         return "Reply sent."
     if kind == "edit":
         await account.edit_message(item["target"], item["message_id"], item["text"])
@@ -732,6 +767,21 @@ async def execute_confirmed(item):
                                          first_name=item["first_name"],
                                          last_name=item["last_name"]))
         return "Contact name updated."
+    if kind == "create_topic":
+        result = await account(functions.channels.CreateForumTopicRequest(
+            channel=item["target"], title=item["topic_title"],
+            random_id=utils.generate_random_long()))
+        topic = getattr(result, "updates", None)
+        return f"Topic '{item['topic_title']}' creation request completed. Check 'list topics' for its ID."
+    if kind in ("close_topic", "reopen_topic"):
+        await account(functions.channels.EditForumTopicRequest(
+            channel=item["target"], topic_id=item["topic_id"],
+            closed=(kind == "close_topic")))
+        return "Topic closed." if kind == "close_topic" else "Topic reopened."
+    if kind == "delete_topic_history":
+        await account(functions.channels.DeleteTopicHistoryRequest(
+            channel=item["target"], top_msg_id=item["topic_id"]))
+        return "Topic history deletion request completed."
     if kind == "send_media":
         await account.send_file(item["target"], item["path"], caption=item.get("caption", ""))
         return "Media sent."
@@ -852,8 +902,8 @@ async def inbound_auto_reply(event):
                              (rule["id"], message_key, datetime.now(timezone.utc).isoformat()))
             if cur.rowcount == 0:
                 continue
-            previous = db.execute("SELECT fired_at FROM automation_fires WHERE rule_id=? AND message_key<>? ORDER BY fired_at DESC LIMIT 1",
-                                  (rule["id"], message_key)).fetchone()
+            previous = db.execute("SELECT fired_at FROM automation_fires WHERE rule_id=? AND message_key<>? AND message_key LIKE ? ORDER BY fired_at DESC LIMIT 1",
+                                  (rule["id"], message_key, peer + ":%")).fetchone()
             if previous and (datetime.now(timezone.utc)-datetime.fromisoformat(previous["fired_at"])).total_seconds() < int(rule["cooldown_seconds"] or 60):
                 db.execute("DELETE FROM automation_fires WHERE rule_id=? AND message_key=?", (rule["id"], message_key))
                 db.commit()
