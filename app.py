@@ -341,13 +341,13 @@ async def begin_message_picker(action, target_text=""):
             "\n\nReply with a number or exact chat name. Say cancel to stop.")
 
 
-async def show_message_choices(operation, entity):
+async def show_message_choices(operation, entity, offset_id=0):
     """List eligible messages and retain only stable message IDs in pending state."""
     if operation == "edit" and getattr(entity, "broadcast", False):
         if not has_admin_right(entity, "edit_messages"):
             return "Your account does not have permission to edit channel posts in this channel."
     candidates = []
-    async for msg in account.iter_messages(entity, limit=100):
+    async for msg in account.iter_messages(entity, limit=30, offset_id=int(offset_id or 0)):
         if operation == "edit" and not msg.out:
             continue
         body = (msg.raw_text or ("[media]" if msg.media else "[empty message]")).replace("\n", " ")
@@ -360,11 +360,12 @@ async def show_message_choices(operation, entity):
         return ("No messages sent by your account were found in that chat." if operation == "edit"
                 else "No messages were found in that chat.")
     set_pending("select_message_item", operation=operation, target=entity,
-                candidates=candidates)
+                candidates=candidates, next_offset_id=int(candidates[-1]["id"]),
+                has_more=(len(candidates) == 30))
     rows = [f"{i}. [{m['date']}] {m['direction']} — {m['preview']} (ID {m['id']})"
             for i, m in enumerate(candidates, 1)]
     return ("Choose the message by number:\n\n" + "\n\n".join(rows) +
-            "\n\nReply with a number. Say cancel to stop.")
+            ("\n\nReply with a number. Type more for older messages." if len(candidates) == 30 else "\n\nReply with a number. Say cancel to stop."))
 
 
 async def choose_message_item(operation, entity, candidate):
@@ -2169,6 +2170,18 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await message.reply_text("Cancelled. Nothing was changed.")
             return
         item = pending
+        if item.get("kind") == "select_message_item" and choice.casefold() in ("more", "older", "next"):
+            if not item.get("has_more"):
+                await message.reply_text("There are no older messages in this chat.")
+                return
+            try:
+                result = await show_message_choices(item["operation"], item["target"],
+                                                     offset_id=item.get("next_offset_id", 0))
+            except Exception as exc:
+                clear_pending()
+                result = f"Couldn't load older messages: {str(exc)[:180]}"
+            await message.reply_text(str(result)[:4000])
+            return
         candidates = item.get("candidates", [])
         selected = None
         if choice.isdigit() and 1 <= int(choice) <= len(candidates):
