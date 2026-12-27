@@ -79,7 +79,7 @@ Groq is only the language/voice understanding provider; never claim an action ha
 Allowed actions:
 chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chats,
 list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
-statistics, list_folders, list_stickers, list_blocked, chat_info, pinned_messages, list_admins, message_link,
+statistics, list_folders, create_folder, edit_folder, delete_folder, get_privacy, set_privacy, list_stickers, list_blocked, chat_info, pinned_messages, list_admins, message_link,
 list_topics, create_topic, close_topic, reopen_topic, delete_topic_history,
 send_poll, vote_poll, send_location, send_contact, restrict_member, unrestrict_member,
 set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
@@ -92,7 +92,7 @@ schedule, list_scheduled, cancel_scheduled, add_auto_reply, list_auto_replies,
 delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
-triggers_any,triggers_all,require_number,exact_match,cooldown_seconds,
+triggers_any,triggers_all,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
 reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,
 poll_question,poll_options,poll_option,latitude,longitude,contact_phone,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
@@ -306,6 +306,70 @@ async def run_action(obj):
         return "\n\n".join(
             f"{getattr(getattr(f, 'title', None), 'text', 'Folder')} | ID: {getattr(f, 'id', '?')}"
             for f in getattr(result, "filters", [])) or "No custom folders were returned."
+    if action in ("create_folder", "edit_folder", "delete_folder"):
+        filters_result = await account(functions.messages.GetDialogFiltersRequest())
+        filters = [x for x in getattr(filters_result, "filters", []) if getattr(x, "id", 0) > 1]
+        if action == "create_folder":
+            title = str(obj.get("folder_title", obj.get("text", ""))).strip()
+            if not title:
+                return "What should the new chat folder be called?"
+            next_id = max([getattr(x, "id", 1) for x in filters] + [1]) + 1
+            if next_id > 255:
+                return "Telegram's custom folder limit has been reached."
+            set_pending("create_folder", folder_id=next_id, folder_title=title)
+            return f"Confirm creating the chat folder '{title}'? Reply yes or no."
+        try:
+            folder_id = int(obj.get("folder_id") or 0)
+        except (TypeError, ValueError):
+            return "Tell me the folder ID from your folder list."
+        folder = next((x for x in filters if x.id == folder_id), None)
+        if not folder:
+            return "I couldn't find that custom folder ID."
+        if action == "delete_folder":
+            set_pending("delete_folder", folder_id=folder_id, folder_title=getattr(getattr(folder, "title", None), "text", "Folder"))
+            return f"Confirm deleting the chat folder '{getattr(getattr(folder, 'title', None), 'text', 'Folder')}'? Chats themselves will not be deleted. Reply yes or no."
+        title = str(obj.get("folder_title", obj.get("text", ""))).strip()
+        if not title:
+            return "What should the folder's new name be?"
+        set_pending("edit_folder", folder_id=folder_id, folder_title=title)
+        return f"Confirm renaming folder {folder_id} to '{title}'? Reply yes or no."
+    if action == "get_privacy":
+        key_name = str(obj.get("privacy_key", obj.get("query", "last_seen"))).strip().casefold()
+        privacy_keys = {
+            "phone_number": types.InputPrivacyKeyPhoneNumber,
+            "last_seen": types.InputPrivacyKeyStatusTimestamp,
+            "profile_photo": types.InputPrivacyKeyProfilePhoto,
+            "bio": types.InputPrivacyKeyAbout,
+            "calls": types.InputPrivacyKeyPhoneCall,
+            "forwards": types.InputPrivacyKeyForwards,
+            "groups": types.InputPrivacyKeyChatInvite,
+        }
+        if key_name not in privacy_keys:
+            return "Privacy categories: phone_number, last_seen, profile_photo, bio, calls, forwards, groups."
+        result = await account(functions.account.GetPrivacyRequest(key=privacy_keys[key_name]()))
+        rules = [type(x).__name__.replace("PrivacyValue", "") for x in getattr(result, "rules", [])]
+        return f"Privacy for {key_name}: " + (", ".join(rules) if rules else "Telegram returned no rules.")
+    if action == "set_privacy":
+        key_name = str(obj.get("privacy_key", "")).strip().casefold()
+        value_name = str(obj.get("privacy_value", "")).strip().casefold()
+        allowed_keys = {
+            "phone_number": types.InputPrivacyKeyPhoneNumber,
+            "last_seen": types.InputPrivacyKeyStatusTimestamp,
+            "profile_photo": types.InputPrivacyKeyProfilePhoto,
+            "bio": types.InputPrivacyKeyAbout,
+            "calls": types.InputPrivacyKeyPhoneCall,
+            "forwards": types.InputPrivacyKeyForwards,
+            "groups": types.InputPrivacyKeyChatInvite,
+        }
+        allowed_values = {
+            "everyone": types.InputPrivacyValueAllowAll,
+            "contacts": types.InputPrivacyValueAllowContacts,
+            "nobody": types.InputPrivacyValueDisallowAll,
+        }
+        if key_name not in allowed_keys or value_name not in allowed_values:
+            return "Specify a supported category (phone_number, last_seen, profile_photo, bio, calls, forwards, groups) and visibility (everyone, contacts, nobody)."
+        set_pending("set_privacy", privacy_key=key_name, privacy_value=value_name)
+        return f"Confirm setting {key_name} visibility to {value_name}? This changes your Telegram account privacy. Reply yes or no."
     if action == "list_stickers":
         result = await account(functions.messages.GetAllStickersRequest(hash=0))
         return "\n\n".join(
@@ -722,6 +786,46 @@ async def run_action(obj):
 
 async def execute_confirmed(item):
     kind = item["kind"]
+    if kind == "create_folder":
+        folder = types.DialogFilter(
+            id=item["folder_id"],
+            title=types.TextWithEntities(text=item["folder_title"], entities=[]),
+            pinned_peers=[], include_peers=[], exclude_peers=[]
+        )
+        await account(functions.messages.UpdateDialogFilterRequest(id=item["folder_id"], filter=folder))
+        return f"Chat folder '{item['folder_title']}' created."
+    if kind == "edit_folder":
+        result = await account(functions.messages.GetDialogFiltersRequest())
+        folder = next((x for x in getattr(result, "filters", []) if getattr(x, "id", None) == item["folder_id"]), None)
+        if not folder:
+            raise ValueError("That chat folder no longer exists.")
+        folder.title = types.TextWithEntities(text=item["folder_title"], entities=[])
+        await account(functions.messages.UpdateDialogFilterRequest(id=item["folder_id"], filter=folder))
+        return f"Chat folder renamed to '{item['folder_title']}'."
+    if kind == "delete_folder":
+        await account(functions.messages.UpdateDialogFilterRequest(id=item["folder_id"], filter=None))
+        return f"Chat folder '{item['folder_title']}' deleted. Your chats were not deleted."
+    if kind == "set_privacy":
+        key_map = {
+            "phone_number": types.InputPrivacyKeyPhoneNumber,
+            "last_seen": types.InputPrivacyKeyStatusTimestamp,
+            "profile_photo": types.InputPrivacyKeyProfilePhoto,
+            "bio": types.InputPrivacyKeyAbout,
+            "calls": types.InputPrivacyKeyPhoneCall,
+            "forwards": types.InputPrivacyKeyForwards,
+            "groups": types.InputPrivacyKeyChatInvite,
+        }
+        value_map = {
+            "everyone": types.InputPrivacyValueAllowAll,
+            "contacts": types.InputPrivacyValueAllowContacts,
+            "nobody": types.InputPrivacyValueDisallowAll,
+        }
+        await account(functions.account.SetPrivacyRequest(
+            key=key_map[item["privacy_key"]](),
+            rules=[value_map[item["privacy_value"]]()
+            ]
+        ))
+        return f"Privacy updated: {item['privacy_key']} is now visible to {item['privacy_value']}."
     if kind == "send":
         kwargs = {"reply_to": item["topic_id"]} if item.get("topic_id") else {}
         await account.send_message(item["target"], item["text"], **kwargs)
