@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+import hashlib
 import os
 import re
 import sqlite3
@@ -11,10 +12,12 @@ from typing import Optional
 
 import aiohttp
 from aiohttp import web
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, MessageHandler, ContextTypes, filters
 from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
+from telethon.errors import SessionPasswordNeededError
+from cryptography.fernet import Fernet
 from telethon.tl import functions, types
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -35,6 +38,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("telegram-personal-assistant")
 account: Optional[TelegramClient] = None
 pending = None
+login_task = None
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
@@ -63,6 +67,9 @@ CREATE TABLE IF NOT EXISTS pending_actions (
 );
 CREATE TABLE IF NOT EXISTS translation_chats (
  peer TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', enabled_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS linked_telegram_session (
+ id INTEGER PRIMARY KEY CHECK(id=1), encrypted_session TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 """)
 # Safe schema upgrades for existing databases.
@@ -1844,6 +1851,107 @@ async def download_attachment(message, context):
         raise
 
 
+
+def _session_fernet():
+    # Encrypt the user session at rest. The key is derived from deployment-only
+    # secrets and is never sent to Telegram or written to application logs.
+    if not BOT_TOKEN or not TG_API_HASH:
+        raise RuntimeError("BOT_TOKEN and TELEGRAM_API_HASH are required to protect the linked session.")
+    material = hashlib.sha256((BOT_TOKEN + ":" + TG_API_HASH).encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(material))
+
+
+def load_linked_session():
+    row = db.execute("SELECT encrypted_session FROM linked_telegram_session WHERE id=1").fetchone()
+    if not row:
+        return ""
+    try:
+        return _session_fernet().decrypt(row["encrypted_session"].encode("ascii")).decode("utf-8")
+    except Exception:
+        log.exception("Could not decrypt the stored Telegram session")
+        return ""
+
+
+def save_linked_session(session_string):
+    encrypted = _session_fernet().encrypt(session_string.encode("utf-8")).decode("ascii")
+    db.execute(
+        "INSERT INTO linked_telegram_session(id,encrypted_session,updated_at) VALUES(1,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET encrypted_session=excluded.encrypted_session, updated_at=excluded.updated_at",
+        (encrypted, datetime.now(timezone.utc).isoformat())
+    )
+    db.commit()
+
+
+async def _finish_qr_login(client, qr_login, message):
+    global account
+    try:
+        await qr_login.wait(timeout=300)
+        if not await client.is_user_authorized():
+            raise RuntimeError("Telegram did not authorize this login.")
+        save_linked_session(client.session.save())
+        account = client
+        account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
+        account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
+        me = await account.get_me()
+        await message.reply_text(
+            "Your personal Telegram account is now connected.\n"
+            f"Connected account: {display_name(me)}\n"
+            "Your existing assistant features are ready."
+        )
+        log.info("Personal Telegram account linked successfully.")
+    except SessionPasswordNeededError:
+        await message.reply_text(
+            "Telegram requires your 2-step verification password to finish this login. "
+            "For your safety, do not send that password to this bot. This QR flow cannot complete "
+            "the additional password step, so no account was linked."
+        )
+        await client.disconnect()
+    except asyncio.TimeoutError:
+        await message.reply_text("The Telegram approval link expired. Send /start to create a fresh link.")
+        await client.disconnect()
+    except Exception:
+        log.exception("QR account linking failed")
+        await message.reply_text("Account linking did not complete. Nothing was saved. Send /start to try again.")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def begin_qr_account_link(message):
+    global login_task
+    if not (TG_API_ID and TG_API_HASH):
+        await message.reply_text("Account linking is not configured yet. Add TELEGRAM_API_ID and TELEGRAM_API_HASH in EthioDeploy.")
+        return
+    if login_task and not login_task.done():
+        await message.reply_text("A Telegram account-linking request is already waiting for approval. Finish it or wait for it to expire.")
+        return
+    if account and account.is_connected() and await account.is_user_authorized():
+        me = await account.get_me()
+        await message.reply_text(f"Your personal Telegram account is already connected: {display_name(me)}.")
+        return
+    client = TelegramClient(StringSession(), TG_API_ID, TG_API_HASH)
+    try:
+        await client.connect()
+        qr_login = await client.qr_login()
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Approve login in Telegram", url=qr_login.url)
+        ]])
+        await message.reply_text(
+            "To link your personal account, tap the button below and approve this login in your official Telegram app. "
+            "Do not forward the link or share it with anyone. The approval link expires in about five minutes.",
+            reply_markup=keyboard
+        )
+        login_task = asyncio.create_task(_finish_qr_login(client, qr_login, message))
+    except Exception:
+        log.exception("Could not start QR account linking")
+        await message.reply_text("I couldn't start Telegram account linking. Check the API settings and try again.")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
 async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global pending
     user = update.effective_user
@@ -1852,6 +1960,10 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if not user or user.id != OWNER_ID:
         await message.reply_text("Unauthorized user.")
+        return
+
+    if (message.text or "").strip().split()[0:1] == ["/start"]:
+        await begin_qr_account_link(message)
         return
 
     if pending and account and account.is_connected() and await account.is_user_authorized():
@@ -2137,10 +2249,11 @@ async def main():
     load_pending()
     if not BOT_TOKEN:
         raise RuntimeError("Set BOT_TOKEN in EthioDeploy.")
-    if not (TG_API_ID and TG_API_HASH and TG_SESSION):
-        log.error("Personal Telegram session is not configured.")
+    stored_session = TG_SESSION or load_linked_session()
+    if not (TG_API_ID and TG_API_HASH and stored_session):
+        log.info("Personal Telegram account is not linked yet. The owner can send /start to begin QR linking.")
     else:
-        account = TelegramClient(StringSession(TG_SESSION), TG_API_ID, TG_API_HASH)
+        account = TelegramClient(StringSession(stored_session), TG_API_ID, TG_API_HASH)
         await account.connect()
         if await account.is_user_authorized():
             account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
