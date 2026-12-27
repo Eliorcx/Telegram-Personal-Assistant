@@ -201,7 +201,7 @@ async def resolve(target):
         try:
             return await account.get_entity(target)
         except Exception:
-            if re.fullmatch(r"\\+?\\d{7,16}", target):
+            if re.fullmatch(r"\+?\d{7,16}", target):
                 raise ValueError("Telegram could not resolve that number. Save it as a contact first or use their username.")
             raise
     if target.lstrip("-").isdigit():
