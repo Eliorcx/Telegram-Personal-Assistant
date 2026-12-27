@@ -89,12 +89,13 @@ pin_message, unpin_message, set_reaction, clear_reaction, download_media, archiv
 unarchive, mute, unmute, mark_read, mark_unread, join, leave, create_group,
 create_channel, add_member, remove_member, promote_admin, set_chat_title,
 set_chat_about, invite_link, list_invite_links, revoke_invite_link, set_slow_mode, list_admin_log, list_participants, save_message, draft, search_media, unread_mentions, list_saved_messages,
+poll_results, close_poll, send_album, send_sticker, join_requests, approve_join_request, decline_join_request, set_chat_photo, set_hidden_prehistory, set_discussion_group, set_allowed_reactions, set_default_permissions, set_privacy_exception, list_message_reactions, save_draft, clear_draft,
 schedule, list_scheduled, cancel_scheduled, add_auto_reply, list_auto_replies,
 delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
 triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
-reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,media_type,
+reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,media_type,discussion_group,reaction_mode,reactions,exception_mode,enabled,send_messages,send_media,send_stickers,send_polls,embed_links,invite_users,pin_messages,change_info,
 poll_question,poll_options,poll_option,latitude,longitude,contact_phone,invite_link,seconds,,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
@@ -1375,6 +1376,8 @@ async def execute_confirmed(item):
             kwargs["video_note"] = True
         elif mode == "gif":
             kwargs["force_document"] = False
+        elif mode == "sticker":
+            kwargs["force_document"] = False
         await account.send_file(item["target"], item["path"], **kwargs)
         return {"voice":"Voice note sent.", "video_note":"Video note sent.", "gif":"GIF sent."}.get(mode, "Media sent.")
     if kind == "add_member":
@@ -1620,7 +1623,32 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await message.reply_text(f"Confirm changing the description of {display_name(item['target'])}? Reply yes or no.")
         return
 
-    if pending and pending.get("kind") in ("await_media", "await_profile_photo"):
+    if pending and pending.get("kind") == "await_album":
+        if (message.text or "").strip().casefold() == "cancel":
+            pending = None
+            await message.reply_text("Album cancelled.")
+            return
+        if (message.text or "").strip().casefold() == "done":
+            item = pending
+            if len(item.get("paths", [])) < 2:
+                await message.reply_text("An album needs at least two files. Attach another file or say cancel.")
+                return
+            pending = None
+            set_pending("send_album", target=item["target"], paths=item["paths"], caption=item.get("caption", ""))
+            await message.reply_text(f"Confirm sending this {len(item['paths'])}-item album? Reply yes or no.")
+            return
+        if not (message.photo or message.document or message.video):
+            await message.reply_text("Attach a photo or video, say done when finished, or cancel.")
+            return
+        try:
+            path = await download_attachment(message, context)
+            pending.setdefault("paths", []).append(path)
+            await message.reply_text(f"Added file {len(pending['paths'])}. Send another, or say done.")
+        except Exception as exc:
+            await message.reply_text(f"Could not add that file: {str(exc)[:180]}")
+        return
+
+    if pending and pending.get("kind") in ("await_media", "await_profile_photo", "await_chat_photo"):
         if not (message.photo or message.document or message.video or message.audio or message.voice):
             if (message.text or "").strip().casefold() == "cancel":
                 pending = None
@@ -1636,6 +1664,9 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             if item["kind"] == "await_media":
                 set_pending("send_media", target=item["target"], caption=item["caption"], path=path, media_mode=item.get("media_mode", "file"))
                 await message.reply_text("Media received. Confirm sending it? Reply yes or no.")
+            elif item["kind"] == "await_chat_photo":
+                set_pending("set_chat_photo", target=item["target"], path=path)
+                await message.reply_text("Photo received. Confirm changing the group/channel photo? Reply yes or no.")
             else:
                 set_pending("set_profile_photo", path=path)
                 await message.reply_text("Photo received. Confirm setting it as your Telegram profile photo? Reply yes or no.")
@@ -1714,7 +1745,7 @@ async def health(request):
         "groq_configured": bool(GROQ_API_KEY),
         "features": ["messaging", "contacts", "groups", "channels", "media",
                      "reactions", "profile", "sessions", "scheduling", "auto_replies",
-                     "global_group_channel_automation", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log"]
+                     "global_group_channel_automation", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log", "poll_management", "album_sending", "sticker_sending", "join_request_management", "chat_photo_management", "default_permissions", "privacy_exceptions", "discussion_group_management", "allowed_reactions", "prehistory_visibility", "draft_management"]
     })
 
 
