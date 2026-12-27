@@ -2366,15 +2366,27 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             result = await run_action({"action": "list_groups"})
             await message.reply_text(str(result)[:4000])
             return
+        # Recognize both "send a message to ..." and the natural phrasing
+        # "send messages in ..." used for Telegram groups/channels.
         direct_send = re.match(
-            r"^(?:send|message)\s+(?:a\s+)?message\s+to\s+(@[a-z0-9_]+|https?://t\.me/\S+)(?:\s+(?:saying|with message)\s+(.+))?$",
+            r"^(?:send|message)\s+(?:a\s+)?messages?\s+(?:to|in)\s+(@[a-z0-9_]+|https?://(?:www\.)?t\.me/\S+)(?:\s+(?:saying|with message)\s+(.+))?$",
             text_value, re.IGNORECASE
         )
         if direct_send:
-            result = await run_action({
-                "action": "send", "target": direct_send.group(1),
-                "text": (direct_send.group(2) or "").strip()
-            })
+            recipient = direct_send.group(1).rstrip(".,;:!?)]}")
+            message_text = (direct_send.group(2) or "").strip()
+            try:
+                result = await run_action({
+                    "action": "send", "target": recipient, "text": message_text
+                })
+            except Exception as exc:
+                # Keep the recipient question active so a corrected username or
+                # public t.me link is treated as the answer, not a new chat.
+                set_pending("await_send_target", text=message_text, topic_id=0)
+                result = (
+                    f"I couldn't resolve {recipient}: {str(exc)[:180]}. "
+                    "Send the correct public Telegram username/link, or say cancel."
+                )
             await message.reply_text(str(result)[:4000])
             return
 
