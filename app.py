@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS action_log (
 CREATE TABLE IF NOT EXISTS pending_actions (
  id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS translation_chats (
+ peer TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', enabled_at TEXT NOT NULL
+);
 """)
 # Safe schema upgrades for existing databases.
 for statement in (
@@ -1539,10 +1542,79 @@ async def process_scheduled():
         await asyncio.sleep(10)
 
 
-async def inbound_auto_reply(event):
-    """Monitor incoming messages/posts in all joined groups and channels."""
+async def translate_to_english(text_value):
+    """Translate text into English using the configured Groq model."""
+    if not GROQ_API_KEY:
+        raise RuntimeError("Groq is not configured for translation.")
+    body = {
+        "model": GROQ_MODEL, "temperature": 0,
+        "messages": [
+            {"role": "system", "content": "Translate the user's text into natural English. If it is already English, return it unchanged. Preserve names, numbers, URLs, formatting and meaning. Return only the translation."},
+            {"role": "user", "content": text_value[:12000]}
+        ]
+    }
+    timeout = aiohttp.ClientTimeout(total=45)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post("https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": "Bearer " + GROQ_API_KEY}, json=body) as response:
+            data = await response.json()
+            if response.status >= 400:
+                raise RuntimeError("Groq translation request failed.")
+            return str(data["choices"][0]["message"]["content"]).strip()
+
+
+async def translation_command(event):
+    """Handle outgoing translate/stop translate commands in any personal-account chat."""
     try:
-        if event.out or not event.raw_text or event.is_private:
+        if not event.out or not event.raw_text:
+            return
+        command = event.raw_text.strip().casefold()
+        if command not in ("translate", "stop translate"):
+            return
+        peer = str(event.chat_id)
+        chat = await event.get_chat()
+        title = display_name(chat)
+        if command == "stop translate":
+            db.execute("DELETE FROM translation_chats WHERE peer=?", (peer,))
+            db.commit()
+            await account.send_message("me", f"English translation stopped for: {title}")
+            return
+        db.execute("INSERT OR REPLACE INTO translation_chats(peer,title,enabled_at) VALUES(?,?,?)",
+                   (peer, title, datetime.now(timezone.utc).isoformat()))
+        db.commit()
+        await account.send_message("me", f"English translation enabled for: {title}. Translating recent messages now.")
+        history = []
+        async for msg in account.iter_messages(chat, limit=30, reverse=True):
+            if msg.id == event.id or not (msg.raw_text or "").strip():
+                continue
+            history.append(f"{msg.date.strftime('%Y-%m-%d %H:%M')} | {msg.raw_text}")
+        if history:
+            translated = await translate_to_english("\n\n".join(history))
+            await account.send_message("me", f"English translations — {title}\n\n{translated[:12000]}")
+        else:
+            await account.send_message("me", f"No recent text messages to translate in {title}.")
+    except Exception:
+        log.exception("Translation command failed")
+        try:
+            await account.send_message("me", "I couldn't complete translation for that chat. Please try again.")
+        except Exception:
+            pass
+
+
+async def inbound_auto_reply(event):
+    """Monitor translated chats and configured automation rules."""
+    try:
+        if event.out or not event.raw_text:
+            return
+        peer = str(event.chat_id)
+        translation = db.execute("SELECT title FROM translation_chats WHERE peer=?", (peer,)).fetchone()
+        if translation:
+            try:
+                translated = await translate_to_english(event.raw_text)
+                await account.send_message("me", f"English translation — {translation['title']}\n\n{translated}")
+            except Exception:
+                log.exception("Incoming message translation failed")
+        if event.is_private:
             return
         chat = await event.get_chat()
         if not (event.is_group or event.is_channel or getattr(chat, "broadcast", False)
@@ -1824,7 +1896,7 @@ async def health(request):
         "groq_configured": bool(GROQ_API_KEY),
         "features": ["messaging", "contacts", "groups", "channels", "media",
                      "reactions", "profile", "sessions", "scheduling", "auto_replies",
-                     "global_group_channel_automation", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log", "poll_management", "album_sending", "sticker_sending", "join_request_management", "chat_photo_management", "default_permissions", "privacy_exceptions", "discussion_group_management", "allowed_reactions", "prehistory_visibility", "draft_management"]
+                     "global_group_channel_automation", "private_english_translation", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log", "poll_management", "album_sending", "sticker_sending", "join_request_management", "chat_photo_management", "default_permissions", "privacy_exceptions", "discussion_group_management", "allowed_reactions", "prehistory_visibility", "draft_management"]
     })
 
 
@@ -1840,6 +1912,7 @@ async def main():
         await account.connect()
         if await account.is_user_authorized():
             account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
+            account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
             log.info("Personal Telegram account connected.")
         else:
             await account.disconnect()
