@@ -13,7 +13,10 @@ from aiohttp import web
 from telegram import Update
 from telegram.ext import Application, MessageHandler, ContextTypes, filters
 from telethon import TelegramClient, events
-from telethon.tl.functions.contacts import ImportContactsRequest
+from telethon.sessions import StringSession
+from telethon.tl.functions.contacts import ImportContactsRequest, BlockRequest, UnblockRequest
+from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest, GetAuthorizationsRequest
+from telethon.tl.functions.messages import UpdatePinnedMessageRequest
 from telethon.tl.types import InputPhoneContact
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -50,9 +53,9 @@ Actions:
 chat, send, send_media, list_chats, list_private, list_groups, list_channels,
 list_contacts, recent_chats, history, search, profile, save_contact, edit, delete,
 forward, archive, unarchive, mark_unread, join, leave, schedule, list_scheduled,
-cancel_scheduled, add_auto_reply, list_auto_replies, delete_auto_reply, clarify.
+cancel_scheduled, add_auto_reply, list_auto_replies, delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply,\nset_profile, set_username, block_user, unblock_user, pin_message, unpin_message, list_sessions, clarify.
 Fields may include: action,target,text,query,source,message_hint,question,reply,
-phone,first_name,last_name,schedule_at,scheduled_id,keyword,rule_id.
+phone,first_name,last_name,schedule_at,scheduled_id,keyword,rule_id,about,username.
 schedule_at must be an ISO-8601 date/time with timezone. If user gives an ambiguous
 time or person, ask a question. For send_media, identify recipient and caption.
 Do not treat a phone number as a message. Do not claim an action succeeded.
@@ -194,7 +197,7 @@ async def run_action(obj):
             return "What words should I search for?"
         messages = await account.get_messages(entity, search=query, limit=25)
         return "\n\n".join(f"{m.id} | {format_message(m)}" for m in messages) or "No matching messages."
-    if action in ("send", "send_media", "edit", "delete", "forward", "join", "leave"):
+    if action in ("send", "send_media", "edit", "delete", "forward", "join", "leave", "block_user", "unblock_user", "pin_message", "unpin_message"):
         entity = await resolve(obj.get("target"))
         if action == "send":
             message = str(obj.get("text", "")).strip()
@@ -205,6 +208,22 @@ async def run_action(obj):
         if action == "send_media":
             pending = {"kind": "await_media", "target": entity, "caption": str(obj.get("text", ""))}
             return f"Send the photo or document you want to send to {display_name(entity)}. I'll ask for confirmation before sending it."
+        if action == "block_user":
+            pending = {"kind": "block_user", "target": entity}
+            return f"Confirm blocking {display_name(entity)}? Reply yes or no."
+        if action == "unblock_user":
+            pending = {"kind": "unblock_user", "target": entity}
+            return f"Confirm unblocking {display_name(entity)}? Reply yes or no."
+        if action in ("pin_message", "unpin_message"):
+            hint = str(obj.get("message_hint", "")).casefold().strip()
+            if not hint:
+                return "Give me a few words from the message you want to pin or unpin."
+            recent = await account.get_messages(entity, limit=100)
+            matches = [m for m in recent if hint in (m.message or "").casefold()]
+            if len(matches) != 1:
+                return "I couldn't identify exactly one message. Give me a more specific phrase."
+            pending = {"kind": action, "target": entity, "id": matches[0].id}
+            return f"Confirm {'pinning' if action == 'pin_message' else 'unpinning'} that message in {display_name(entity)}? Reply yes or no."
         if action == "join":
             pending = {"kind": "join", "target": entity}
             return f"Confirm joining {display_name(entity)}? Reply yes or no."
@@ -286,6 +305,47 @@ async def run_action(obj):
         cur = db.execute("DELETE FROM auto_replies WHERE id=?", (rid,))
         db.commit()
         return "Automatic reply deleted." if cur.rowcount else "I couldn't find that rule."
+    if action in ("enable_auto_reply", "disable_auto_reply"):
+        rid = int(obj.get("rule_id") or 0)
+        enabled = 1 if action == "enable_auto_reply" else 0
+        cur = db.execute("UPDATE auto_replies SET enabled=? WHERE id=?", (enabled, rid))
+        db.commit()
+        return ("Automatic reply enabled." if enabled else "Automatic reply disabled.") if cur.rowcount else "I couldn't find that rule."
+    if action == "edit_auto_reply":
+        rid = int(obj.get("rule_id") or 0)
+        keyword = str(obj.get("keyword", "")).strip().casefold()
+        reply = str(obj.get("text", obj.get("reply", ""))).strip()
+        if not keyword and not reply:
+            return "Provide a new trigger keyword, a new reply, or both."
+        fields, values = [], []
+        if keyword:
+            fields.append("keyword=?"); values.append(keyword)
+        if reply:
+            fields.append("reply=?"); values.append(reply)
+        values.append(rid)
+        cur = db.execute("UPDATE auto_replies SET " + ",".join(fields) + " WHERE id=?", values)
+        db.commit()
+        return "Automatic reply updated." if cur.rowcount else "I couldn't find that rule."
+    if action == "set_profile":
+        first = str(obj.get("first_name", "")).strip()
+        last = str(obj.get("last_name", "")).strip()
+        about = str(obj.get("about", "")).strip()
+        if not any((first, last, about)):
+            return "Tell me the new first name, last name, or bio."
+        pending = {"kind": "set_profile", "first_name": first, "last_name": last, "about": about}
+        return "Confirm updating the requested profile fields? Reply yes or no."
+    if action == "set_username":
+        username = str(obj.get("username", "")).strip().lstrip("@")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username):
+            return "Enter a valid Telegram username (5–32 letters, numbers or underscores; it must start with a letter)."
+        pending = {"kind": "set_username", "username": username}
+        return f"Confirm changing your username to @{username}? Reply yes or no."
+    if action == "list_sessions":
+        result = await account(GetAuthorizationsRequest())
+        rows = []
+        for item in result.authorizations:
+            rows.append(f"{item.device_model or 'Unknown device'} | {item.platform or 'Unknown platform'} | {item.system_version or ''} | current: {'yes' if item.current else 'no'} | last active: {item.date_active}")
+        return "\\n\\n".join(rows) or "No active sessions were returned."
     return "I couldn't identify that request. Please describe it in ordinary language."
 
 
@@ -306,6 +366,29 @@ async def execute_confirmed(item):
     if kind == "join":
         await account.join_channel(item["target"])
         return "Join request completed."
+    if kind == "block_user":
+        await account(BlockRequest(item["target"]))
+        return "User blocked."
+    if kind == "unblock_user":
+        await account(UnblockRequest(item["target"]))
+        return "User unblocked."
+    if kind == "pin_message":
+        await account(UpdatePinnedMessageRequest(item["target"], item["id"], silent=False))
+        return "Message pinned where Telegram permits."
+    if kind == "unpin_message":
+        await account(UpdatePinnedMessageRequest(item["target"], item["id"], unpin=True))
+        return "Message unpinned where Telegram permits."
+    if kind == "set_profile":
+        me = await account.get_me()
+        await account(UpdateProfileRequest(
+            first_name=item["first_name"] or me.first_name or "",
+            last_name=item["last_name"] if item["last_name"] else (me.last_name or ""),
+            about=item["about"] if item["about"] else ""
+        ))
+        return "Profile updated."
+    if kind == "set_username":
+        await account(UpdateUsernameRequest(item["username"]))
+        return "Username updated."
     if kind == "leave":
         await account.delete_dialog(item["target"])
         return "You left the selected conversation."
