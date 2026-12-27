@@ -1777,7 +1777,9 @@ async def inbound_auto_reply(event):
 
 
 async def download_attachment(message, context):
-    attachment = message.effective_attachment
+    # Telegram photo attachments are a list of PhotoSize objects; use the
+    # largest one. Other attachment types expose get_file() directly.
+    attachment = message.photo[-1] if message.photo else message.effective_attachment
     file_obj = await attachment.get_file()
     file_size = getattr(file_obj, "file_size", None)
     if file_size and file_size > MAX_UPLOAD:
