@@ -923,7 +923,7 @@ async def run_action(obj):
             if not text_value:
                 return "What should the reply say?"
             sender = await message.get_sender()
-            sender_id = getattr(message, "sender_id", None)
+            sender_id = getattr(message, "sender_id", None) if isinstance(sender, types.User) else None
             sender_name = display_name(sender) if sender else "the sender"
             reply_mode = str(obj.get("reply_mode", "")).strip().casefold()
             if reply_mode not in ("threaded", "new"):
@@ -944,6 +944,13 @@ async def run_action(obj):
                 return f"Should I tag/mention {sender_name} in the message? Reply yes or no."
             if quote_original is None:
                 return "Should I include a quote of the original message above the reply? Reply yes or no."
+            clear_pending()
+            set_pending("reply", target=entity, message_id=message.id, text=text_value,
+                        topic_id=int(obj.get("topic_id") or 0), reply_mode=reply_mode,
+                        mention_sender=mention_sender, quote_original=quote_original,
+                        source_message_text=str(getattr(message, "message", "") or ""),
+                        sender_id=int(sender_id) if sender_id else 0,
+                        sender_name=sender_name)
             return (f"Confirm sending this {'direct reply' if reply_mode == 'threaded' else 'new message'} "
                     f"to {display_name(entity)}?\n\n{text_value}\n\nReply yes or no.")
         if action in ("edit", "delete", "forward", "pin_message", "unpin_message",
