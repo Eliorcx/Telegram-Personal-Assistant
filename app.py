@@ -105,14 +105,14 @@ set_chat_about, invite_link, list_invite_links, revoke_invite_link, set_slow_mod
 poll_results, close_poll, send_album, send_sticker, join_requests, approve_join_request, decline_join_request, set_chat_photo, set_hidden_prehistory, set_discussion_group, set_allowed_reactions, set_default_permissions, set_privacy_exception, list_message_reactions, save_draft, clear_draft,
 schedule, list_scheduled, cancel_scheduled, edit_scheduled, add_auto_reply, list_auto_replies,
 delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
-Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
+Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,reply_mode,mention_sender,quote_original,
 last_name,schedule_at,scheduled_id,repeat_seconds,keyword,rule_id,about,username,message_id,
 triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
 reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,media_type,discussion_group,reaction_mode,reactions,exception_mode,enabled,send_messages,send_media,send_stickers,send_polls,embed_links,invite_users,pin_messages,change_info,
 poll_question,poll_options,poll_option,quiz,multiple_choice,correct_option,latitude,longitude,contact_phone,invite_link,seconds,,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
-ask a question. For automatic replies, target may be one group/channel name or public t.me link, or targets may contain several joined groups/channels. If no target is specified, the rule applies to all joined groups/channels. Never auto-join private invite links to create a rule. Confirm automation creation by showing its scope, trigger, and exact reply. For send, reply, forward, media, group/channel administration, and destructive changes, prepare a confirmation before doing it. Never expose secrets.
+ask a question. For automatic replies, target may be one group/channel name or public t.me link, or targets may contain several joined groups/channels. If no target is specified, the rule applies to all joined groups/channels. Never auto-join private invite links to create a rule. Confirm automation creation by showing its scope, trigger, and exact reply. For replies, preserve the exact target message. If the owner does not specify whether to reply directly to that message or send a new standalone message, ask. If the owner does not specify whether to mention/tag the sender, ask. If the owner does not specify whether to quote the original message in the reply text, ask. Use reply_mode="threaded" for a Telegram reply attached to the original message and reply_mode="new" for a standalone message. mention_sender and quote_original must be booleans. Never invent message content or sender identity. For send, reply, forward, media, group/channel administration, and destructive changes, prepare a confirmation before doing it. Never expose secrets.
 For casual conversation use chat. Return JSON only."""
 
 
@@ -922,9 +922,30 @@ async def run_action(obj):
             text_value = str(obj.get("text", "")).strip()
             if not text_value:
                 return "What should the reply say?"
-            set_pending("reply", target=entity, message_id=message.id, text=text_value,
-                        topic_id=int(obj.get("topic_id") or 0))
-            return f"Confirm replying to message {message.id} in {display_name(entity)}? Reply yes or no."
+            sender = await message.get_sender()
+            sender_id = getattr(message, "sender_id", None)
+            sender_name = display_name(sender) if sender else "the sender"
+            reply_mode = str(obj.get("reply_mode", "")).strip().casefold()
+            if reply_mode not in ("threaded", "new"):
+                reply_mode = ""
+            mention_value = obj.get("mention_sender")
+            mention_sender = mention_value if isinstance(mention_value, bool) else None
+            quote_value = obj.get("quote_original")
+            quote_original = quote_value if isinstance(quote_value, bool) else None
+            set_pending("reply_options", target=entity, message_id=message.id, text=text_value,
+                        topic_id=int(obj.get("topic_id") or 0), reply_mode=reply_mode,
+                        mention_sender=mention_sender, quote_original=quote_original,
+                        source_message_text=str(getattr(message, "message", "") or ""),
+                        sender_id=int(sender_id) if sender_id else 0,
+                        sender_name=sender_name)
+            if not reply_mode:
+                return "Should I reply directly to the original message, or send a new standalone message? Reply 'directly' or 'new'."
+            if mention_sender is None:
+                return f"Should I tag/mention {sender_name} in the message? Reply yes or no."
+            if quote_original is None:
+                return "Should I include a quote of the original message above the reply? Reply yes or no."
+            return (f"Confirm sending this {'direct reply' if reply_mode == 'threaded' else 'new message'} "
+                    f"to {display_name(entity)}?\n\n{text_value}\n\nReply yes or no.")
         if action in ("edit", "delete", "forward", "pin_message", "unpin_message",
                       "set_reaction", "clear_reaction", "download_media"):
             message = await find_message(entity, obj, require_out=(action == "edit"))
@@ -1371,9 +1392,27 @@ async def execute_confirmed(item):
         await account(functions.messages.SendVoteRequest(peer=item["target"], msg_id=item["message_id"], options=[item["poll_option"]]))
         return "Poll vote submitted."
     if kind == "reply":
-        reply_to = item.get("message_id") or item.get("topic_id")
-        await account.send_message(item["target"], item["text"], reply_to=reply_to)
-        return "Reply sent."
+        text_value = str(item["text"])
+        quote_text = str(item.get("source_message_text") or "").strip()
+        if item.get("quote_original") and quote_text:
+            quote_text = quote_text[:700]
+            text_value = f"“{quote_text}”\\n\\n{text_value}"
+        entities = []
+        if item.get("mention_sender") and item.get("sender_id"):
+            mention_name = str(item.get("sender_name") or "sender")
+            mention_text = "@" + mention_name
+            # Telegram entity offsets are UTF-16 code units, not Python code points.
+            mention_length = len(mention_text.encode("utf-16-le")) // 2
+            text_value = mention_text + " " + text_value
+            entities.append(types.MessageEntityMentionName(
+                offset=0, length=mention_length, user_id=int(item["sender_id"])))
+        kwargs = {}
+        if item.get("reply_mode") == "threaded":
+            kwargs["reply_to"] = item.get("message_id") or item.get("topic_id")
+        if entities:
+            kwargs["formatting_entities"] = entities
+        await account.send_message(item["target"], text_value, **kwargs)
+        return "Reply sent." if item.get("reply_mode") == "threaded" else "New message sent."
     if kind == "edit":
         await account.edit_message(item["target"], item["message_id"], item["text"])
         return "Your message was edited."
@@ -1816,6 +1855,60 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             clear_pending()
             await message.reply_text("The saved pending action could not be restored. It has been cleared safely. Please start that request again.")
             return
+
+    if pending and pending.get("kind") == "reply_options":
+        answer = (message.text or "").strip().casefold()
+        if answer in ("cancel", "stop"):
+            clear_pending()
+            await message.reply_text("Cancelled. Nothing was sent.")
+            return
+        item = dict(pending)
+        step = item.get("step", "mode" if not item.get("reply_mode") else
+                        "mention" if item.get("mention_sender") is None else
+                        "quote" if item.get("quote_original") is None else "confirm")
+        if step == "mode":
+            if answer in ("directly", "direct", "reply", "threaded", "to original", "original"):
+                item["reply_mode"] = "threaded"
+            elif answer in ("new", "new message", "standalone", "separate"):
+                item["reply_mode"] = "new"
+            else:
+                await message.reply_text("Please answer 'directly' to attach the reply to the original message, or 'new' to send a separate message.")
+                return
+            step = "mention"
+        elif step == "mention":
+            if answer in ("yes", "y", "tag", "mention", "tag them"):
+                item["mention_sender"] = True
+            elif answer in ("no", "n", "don't", "dont", "no tag", "no mention"):
+                item["mention_sender"] = False
+            else:
+                await message.reply_text("Should I tag/mention the sender? Reply yes or no.")
+                return
+            step = "quote"
+        elif step == "quote":
+            if answer in ("yes", "y", "quote", "include quote"):
+                item["quote_original"] = True
+            elif answer in ("no", "n", "don't", "dont", "no quote", "without quote"):
+                item["quote_original"] = False
+            else:
+                await message.reply_text("Should I include the original message as a quote? Reply yes or no.")
+                return
+            step = "confirm"
+        if step == "mention":
+            item["step"] = "mention"
+            set_pending("reply_options", **{k:v for k,v in item.items() if k != "kind"})
+            await message.reply_text(f"Should I tag/mention {item.get('sender_name', 'the sender')} in the message? Reply yes or no.")
+            return
+        if step == "quote":
+            item["step"] = "quote"
+            set_pending("reply_options", **{k:v for k,v in item.items() if k != "kind"})
+            await message.reply_text("Should I include a quote of the original message above your reply? Reply yes or no.")
+            return
+        clear_pending()
+        set_pending("reply", **{k:v for k,v in item.items() if k not in ("step", "kind")})
+        await message.reply_text(
+            f"Confirm sending this {'direct reply' if item.get('reply_mode') == 'threaded' else 'new standalone message'} "
+            f"to {display_name(item['target'])}?\\n\\n{item['text']}\\n\\nReply yes or no.")
+        return
 
     if pending and pending.get("kind") == "select_admin_chat":
         if (text_value := (message.text or "").strip()).casefold() == "cancel":
