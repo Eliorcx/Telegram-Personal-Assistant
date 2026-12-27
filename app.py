@@ -67,6 +67,9 @@ for statement in (
         db.execute(statement)
     except sqlite3.OperationalError:
         pass
+# A process interrupted while sending a scheduled message is not retried automatically:
+# Telegram may already have accepted it before the service crashed.
+db.execute("UPDATE scheduled SET status='failed' WHERE status='processing'")
 db.commit()
 
 INSTRUCTIONS = """You are the natural-language intent parser for an owner's personal Telegram account.
@@ -294,10 +297,10 @@ async def run_action(obj):
             if getattr(ent, "broadcast", False): channels += 1
             elif getattr(ent, "megagroup", False) or ent.__class__.__name__ == "Chat": groups += 1
         totals.update({"Chats": chats, "Groups": groups, "Channels": channels})
-        return "\\n".join(f"{k}: {v}" for k,v in totals.items())
+        return "\n".join(f"{k}: {v}" for k,v in totals.items())
     if action == "list_folders":
         result = await account(functions.messages.GetDialogFiltersRequest())
-        return "\\n\\n".join(
+        return "\n\n".join(
             f"{getattr(getattr(f, 'title', None), 'text', 'Folder')} | ID: {getattr(f, 'id', '?')}"
             for f in getattr(result, "filters", [])) or "No custom folders were returned."
     if action == "list_stickers":
@@ -788,7 +791,7 @@ async def inbound_auto_reply(event):
             exact = bool(cond.get("exact"))
             any_ok = not any_terms or any((body == t if exact else t in body) for t in any_terms)
             all_ok = all((body == t if exact else t in body) for t in all_terms)
-            number_ok = not cond.get("require_number") or bool(re.search(r"(?<!\\w)\\d+(?!\\w)", body))
+            number_ok = not cond.get("require_number") or bool(re.search(r"(?<!\w)\d+(?!\w)", body))
             if not (any_ok and all_ok and number_ok):
                 continue
             if rule["first_only"]:
