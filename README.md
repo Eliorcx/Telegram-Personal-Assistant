@@ -1,6 +1,6 @@
 # Telegram Personal Assistant
 
-Owner-only Telegram assistant controlled through ordinary natural-language messages. It uses **xAI Grok** to interpret requests and Telethon to access the separately authorized personal Telegram account.
+Owner-only Telegram assistant controlled through ordinary natural-language messages. It uses **Groq** to interpret requests and Telethon to access the separately authorized personal Telegram account.
 
 ## No saved commands
 
@@ -34,8 +34,8 @@ Set these privately in EthioDeploy. Do not commit secrets to GitHub.
 
 - `BOT_TOKEN` — Telegram bot token from BotFather.
 - `OWNER_TELEGRAM_ID` — owner's numeric Telegram ID (default in code: `6939310373`).
-- `XAI_API_KEY` — API key for xAI Grok.
-- `XAI_MODEL` — Grok model name (default: `grok-3-mini`).
+- `GROQ_API_KEY` — API key for Groq.
+- `GROQ_MODEL` — Groq model name (default: `openai/gpt-oss-20b`).
 - `TELEGRAM_API_ID` — Telegram API ID from `my.telegram.org`.
 - `TELEGRAM_API_HASH` — Telegram API hash from `my.telegram.org`.
 - `TELEGRAM_SESSION` — authorized Telethon StringSession for the owner's personal account.
