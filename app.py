@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -21,6 +22,8 @@ OWNER_ID = int(os.getenv("OWNER_TELEGRAM_ID", "6939310373"))
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+GROQ_TTS_MODEL = os.getenv("GROQ_TTS_MODEL", "canopylabs/orpheus-v1-english")
 TG_API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
 TG_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 TG_SESSION = os.getenv("TELEGRAM_SESSION", "")
@@ -37,7 +40,7 @@ db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS scheduled (
  id INTEGER PRIMARY KEY AUTOINCREMENT, peer TEXT NOT NULL, message TEXT NOT NULL,
- send_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
+ send_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', repeat_seconds INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS auto_replies (
  id INTEGER PRIMARY KEY AUTOINCREMENT, keyword TEXT NOT NULL, reply TEXT NOT NULL,
@@ -74,6 +77,10 @@ for statement in (
         db.execute(statement)
     except sqlite3.OperationalError:
         pass
+try:
+    db.execute("ALTER TABLE scheduled ADD COLUMN repeat_seconds INTEGER NOT NULL DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
 # A process interrupted while sending a scheduled message is not retried automatically:
 # Telegram may already have accepted it before the service crashed.
 db.execute("UPDATE scheduled SET status='failed' WHERE status='processing'")
@@ -96,10 +103,10 @@ unarchive, mute, unmute, mark_read, mark_unread, join, leave, create_group,
 create_channel, add_member, remove_member, promote_admin, set_chat_title,
 set_chat_about, invite_link, list_invite_links, revoke_invite_link, set_slow_mode, list_admin_log, list_participants, save_message, draft, search_media, unread_mentions, list_saved_messages,
 poll_results, close_poll, send_album, send_sticker, join_requests, approve_join_request, decline_join_request, set_chat_photo, set_hidden_prehistory, set_discussion_group, set_allowed_reactions, set_default_permissions, set_privacy_exception, list_message_reactions, save_draft, clear_draft,
-schedule, list_scheduled, cancel_scheduled, add_auto_reply, list_auto_replies,
+schedule, list_scheduled, cancel_scheduled, edit_scheduled, add_auto_reply, list_auto_replies,
 delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
-last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
+last_name,schedule_at,scheduled_id,repeat_seconds,keyword,rule_id,about,username,message_id,
 triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
 reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,media_type,discussion_group,reaction_mode,reactions,exception_mode,enabled,send_messages,send_media,send_stickers,send_polls,embed_links,invite_users,pin_messages,change_info,
 poll_question,poll_options,poll_option,quiz,multiple_choice,correct_option,latitude,longitude,contact_phone,invite_link,seconds,,contact_first_name,contact_last_name,until_seconds.
@@ -1103,13 +1110,39 @@ async def run_action(obj):
             return "I couldn't understand that date and time. Please provide an exact date and time."
         if when.timestamp() <= datetime.now(timezone.utc).timestamp():
             return "That scheduled time is in the past."
-        cur = db.execute("INSERT INTO scheduled(peer,message,send_at) VALUES(?,?,?)",
-                         (schedule_peer(entity), message, when.isoformat()))
+        try:
+            repeat_seconds = max(0, min(31536000, int(obj.get("repeat_seconds") or 0)))
+        except (TypeError, ValueError):
+            return "Repeat interval must be a number of seconds."
+        cur = db.execute("INSERT INTO scheduled(peer,message,send_at,repeat_seconds) VALUES(?,?,?,?)",
+                         (schedule_peer(entity), message, when.isoformat(), repeat_seconds))
         db.commit()
-        return f"Scheduled message #{cur.lastrowid} for {display_name(entity)} at {when.isoformat()} (UTC)."
+        repeat_label = f" Repeats every {repeat_seconds} seconds." if repeat_seconds else ""
+        return f"Scheduled message #{cur.lastrowid} for {display_name(entity)} at {when.isoformat()} (UTC).{repeat_label}"
     if action == "list_scheduled":
-        rows = db.execute("SELECT id,peer,message,send_at,status FROM scheduled WHERE status IN ('pending','failed') ORDER BY send_at").fetchall()
-        return "\n\n".join(f"#{r['id']} | {r['peer']} | {r['send_at']} | {r['status']}\n{r['message']}" for r in rows) or "No pending scheduled messages."
+        rows = db.execute("SELECT id,peer,message,send_at,status,repeat_seconds FROM scheduled WHERE status IN ('pending','failed') ORDER BY send_at").fetchall()
+        return "\n\n".join(f"#{r['id']} | {r['peer']} | {r['send_at']} | {r['status']} | repeat={r['repeat_seconds']}s\n{r['message']}" for r in rows) or "No pending scheduled messages."
+    if action == "edit_scheduled":
+        rid = int(obj.get("scheduled_id") or 0)
+        row = db.execute("SELECT * FROM scheduled WHERE id=? AND status='pending'", (rid,)).fetchone()
+        if not row:
+            return "I couldn't find that pending scheduled message."
+        message = str(obj.get("text") or row["message"]).strip()
+        raw_time = str(obj.get("schedule_at") or row["send_at"]).strip()
+        try:
+            when = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+            if when.tzinfo is None:
+                return "Include a timezone or UTC offset in the scheduled time."
+            when = when.astimezone(timezone.utc)
+        except ValueError:
+            return "I couldn't understand that date and time."
+        if when <= datetime.now(timezone.utc):
+            return "The new scheduled time must be in the future."
+        repeat_seconds = row["repeat_seconds"] if "repeat_seconds" not in obj else max(0, min(31536000, int(obj["repeat_seconds"] or 0)))
+        db.execute("UPDATE scheduled SET message=?,send_at=?,repeat_seconds=? WHERE id=? AND status='pending'",
+                   (message, when.isoformat(), repeat_seconds, rid))
+        db.commit()
+        return f"Scheduled message #{rid} updated."
     if action == "cancel_scheduled":
         rid = int(obj.get("scheduled_id") or 0)
         cur = db.execute("UPDATE scheduled SET status='cancelled' WHERE id=? AND status='pending'", (rid,))
@@ -1530,7 +1563,12 @@ async def process_scheduled():
                         peer = row["peer"]
                         entity = await account.get_entity(peer if peer.startswith("@") else int(peer))
                         await account.send_message(entity, row["message"])
-                        db.execute("UPDATE scheduled SET status='sent' WHERE id=?", (row["id"],))
+                        if int(row["repeat_seconds"] or 0) > 0:
+                            next_run = datetime.now(timezone.utc) + __import__("datetime").timedelta(seconds=int(row["repeat_seconds"]))
+                            db.execute("UPDATE scheduled SET status='pending',send_at=? WHERE id=?",
+                                       (next_run.isoformat(), row["id"]))
+                        else:
+                            db.execute("UPDATE scheduled SET status='sent' WHERE id=?", (row["id"],))
                         log_action("scheduled_send", peer, "sent")
                     except Exception as exc:
                         log.exception("Scheduled message %s failed", row["id"])
@@ -1540,6 +1578,68 @@ async def process_scheduled():
         except Exception:
             log.exception("Scheduler loop error")
         await asyncio.sleep(10)
+
+
+async def groq_describe_image(path, prompt="Describe this image and read any visible text."):
+    """Analyze an owner-supplied image using Groq's vision-capable chat endpoint."""
+    if not GROQ_API_KEY:
+        raise RuntimeError("Groq is not configured.")
+    with open(path, "rb") as handle:
+        encoded = base64.b64encode(handle.read()).decode("ascii")
+    ext = os.path.splitext(path)[1].lower()
+    mime = "image/png" if ext == ".png" else "image/webp" if ext == ".webp" else "image/jpeg"
+    body = {
+        "model": GROQ_VISION_MODEL,
+        "temperature": 0.2,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt[:3000]},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}
+            ]
+        }]
+    }
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": "Bearer " + GROQ_API_KEY},
+            json=body
+        ) as response:
+            data = await response.json()
+            if response.status >= 400:
+                log.error("Groq vision error %s: %s", response.status, data)
+                raise RuntimeError("Image understanding failed. Check GROQ_VISION_MODEL and your Groq model access.")
+            return str(data["choices"][0]["message"]["content"]).strip()
+
+
+async def groq_speak(text_value, voice="autumn"):
+    """Generate a voice response using Groq's speech endpoint."""
+    if not GROQ_API_KEY:
+        raise RuntimeError("Groq is not configured.")
+    timeout = aiohttp.ClientTimeout(total=120)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            "https://api.groq.com/openai/v1/audio/speech",
+            headers={"Authorization": "Bearer " + GROQ_API_KEY},
+            json={"model": GROQ_TTS_MODEL, "input": text_value[:4000],
+                  "voice": voice, "response_format": "wav"}
+        ) as response:
+            if response.status >= 400:
+                detail = await response.text()
+                log.error("Groq TTS error %s: %s", response.status, detail[:1000])
+                raise RuntimeError("Groq voice generation is unavailable for the configured model/account.")
+            audio_bytes = await response.read()
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+    try:
+        handle.write(audio_bytes)
+        handle.close()
+        return handle.name
+    except Exception:
+        handle.close()
+        try: os.unlink(handle.name)
+        except OSError: pass
+        raise
 
 
 async def translate_to_english(text_value):
@@ -1827,6 +1927,36 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     text_value = (message.text or message.caption or "").strip()
+    if message.photo:
+        image_path = None
+        try:
+            image_path = await download_attachment(message, context)
+            description = await groq_describe_image(image_path, text_value or "Describe this image in detail and read visible text.")
+            await message.reply_text(description[:4000])
+        except Exception as exc:
+            await message.reply_text(f"Could not understand that image: {str(exc)[:250]}")
+        finally:
+            if image_path:
+                try: os.unlink(image_path)
+                except OSError: pass
+        return
+    if text_value.casefold().startswith(("speak:", "say aloud:", "voice reply:")):
+        speech_text = text_value.split(":", 1)[1].strip()
+        if not speech_text:
+            await message.reply_text("Tell me what text to speak after 'speak:'.")
+            return
+        speech_path = None
+        try:
+            speech_path = await groq_speak(speech_text)
+            with open(speech_path, "rb") as audio:
+                await message.reply_voice(voice=audio, caption="Generated voice reply")
+        except Exception as exc:
+            await message.reply_text(f"Could not generate a voice reply: {str(exc)[:250]}")
+        finally:
+            if speech_path:
+                try: os.unlink(speech_path)
+                except OSError: pass
+        return
     if not text_value:
         # Voice notes are transcribed by Groq, never sent to a third-party provider.
         if message.voice or message.audio:
@@ -1896,7 +2026,7 @@ async def health(request):
         "groq_configured": bool(GROQ_API_KEY),
         "features": ["messaging", "contacts", "groups", "channels", "media",
                      "reactions", "profile", "sessions", "scheduling", "auto_replies",
-                     "global_group_channel_automation", "private_english_translation", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log", "poll_management", "album_sending", "sticker_sending", "join_request_management", "chat_photo_management", "default_permissions", "privacy_exceptions", "discussion_group_management", "allowed_reactions", "prehistory_visibility", "draft_management"]
+                     "global_group_channel_automation", "private_english_translation", "image_understanding", "voice_reply_generation", "recurring_scheduling", "scheduled_message_editing", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log", "poll_management", "album_sending", "sticker_sending", "join_request_management", "chat_photo_management", "default_permissions", "privacy_exceptions", "discussion_group_management", "allowed_reactions", "prehistory_visibility", "draft_management"]
     })
 
 
