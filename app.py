@@ -12,7 +12,7 @@ import aiohttp
 from aiohttp import web
 from telegram import Update
 from telegram.ext import Application, MessageHandler, ContextTypes, filters
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
 from telethon.tl.functions.contacts import ImportContactsRequest, BlockRequest, UnblockRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest, GetAuthorizationsRequest
@@ -53,7 +53,8 @@ Actions:
 chat, send, send_media, list_chats, list_private, list_groups, list_channels,
 list_contacts, recent_chats, history, search, profile, save_contact, edit, delete,
 forward, archive, unarchive, mark_unread, join, leave, schedule, list_scheduled,
-cancel_scheduled, add_auto_reply, list_auto_replies, delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply,\nset_profile, set_username, block_user, unblock_user, pin_message, unpin_message, list_sessions, clarify.
+cancel_scheduled, add_auto_reply, list_auto_replies, delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply,
+set_profile, set_username, block_user, unblock_user, pin_message, unpin_message, list_sessions, clarify.
 Fields may include: action,target,text,query,source,message_hint,question,reply,
 phone,first_name,last_name,schedule_at,scheduled_id,keyword,rule_id,about,username.
 schedule_at must be an ISO-8601 date/time with timezone. If user gives an ambiguous
@@ -124,7 +125,7 @@ async def resolve(target):
 
 
 def peer_key(entity):
-    return str(getattr(entity, "id", entity))
+    return str(utils.get_peer_id(entity))
 
 
 def format_message(message):
@@ -383,7 +384,7 @@ async def execute_confirmed(item):
         await account(UpdateProfileRequest(
             first_name=item["first_name"] or me.first_name or "",
             last_name=item["last_name"] if item["last_name"] else (me.last_name or ""),
-            about=item["about"] if item["about"] else ""
+            about=item["about"] if item["about"] else (getattr(me, "about", "") or "")
         ))
         return "Profile updated."
     if kind == "set_username":
