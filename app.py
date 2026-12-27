@@ -1967,7 +1967,10 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if (message.text or "").strip().split()[0:1] == ["/start"]:
-        await begin_qr_account_link(message)
+        await message.reply_text(
+            "Connect your personal Telegram account securely from the website: "
+            "https://telegram-personal-assistant.ethiodeploy.app"
+        )
         return
 
     if pending and account and account.is_connected() and await account.is_user_authorized():
