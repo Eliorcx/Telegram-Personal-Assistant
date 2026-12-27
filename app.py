@@ -329,7 +329,7 @@ async def begin_message_picker(action, target_text="", offset=0):
                     chats.append(entity)
     if not chats:
         return "I couldn't find any eligible chats for that action."
-    page = chats[int(offset):int(offset) + 30]
+    page = chats[int(offset):int(offset) + 20]
     set_pending("select_message_chat", operation=action, candidates=page,
                 next_offset=int(offset) + len(page), has_more=(int(offset) + len(page) < len(chats)))
     rows = []
@@ -349,7 +349,7 @@ async def show_message_choices(operation, entity, offset_id=0):
         if not has_admin_right(entity, "edit_messages"):
             return "Your account does not have permission to edit channel posts in this channel."
     candidates = []
-    async for msg in account.iter_messages(entity, limit=30, offset_id=int(offset_id or 0)):
+    async for msg in account.iter_messages(entity, limit=12, offset_id=int(offset_id or 0)):
         if operation == "edit" and not msg.out:
             continue
         body = (msg.raw_text or ("[media]" if msg.media else "[empty message]")).replace("\n", " ")
@@ -363,11 +363,11 @@ async def show_message_choices(operation, entity, offset_id=0):
                 else "No messages were found in that chat.")
     set_pending("select_message_item", operation=operation, target=entity,
                 candidates=candidates, next_offset_id=int(candidates[-1]["id"]),
-                has_more=(len(candidates) == 30))
+                has_more=(len(candidates) == 12))
     rows = [f"{i}. [{m['date']}] {m['direction']} — {m['preview']} (ID {m['id']})"
             for i, m in enumerate(candidates, 1)]
     return ("Choose the message by number:\n\n" + "\n\n".join(rows) +
-            ("\n\nReply with a number. Type more for older messages." if len(candidates) == 30 else "\n\nReply with a number. Say cancel to stop."))
+            ("\n\nReply with a number. Type more for older messages." if len(candidates) == 12 else "\n\nReply with a number. Say cancel to stop."))
 
 
 async def choose_message_item(operation, entity, candidate):
