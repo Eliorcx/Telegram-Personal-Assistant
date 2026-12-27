@@ -61,7 +61,8 @@ for statement in (
     "ALTER TABLE auto_replies ADD COLUMN first_only INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE auto_replies ADD COLUMN peer TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE auto_replies ADD COLUMN conditions_json TEXT NOT NULL DEFAULT '{}'",
-    "ALTER TABLE auto_replies ADD COLUMN cooldown_seconds INTEGER NOT NULL DEFAULT 60"
+    "ALTER TABLE auto_replies ADD COLUMN cooldown_seconds INTEGER NOT NULL DEFAULT 60",
+    "ALTER TABLE auto_replies ADD COLUMN scope_json TEXT NOT NULL DEFAULT '[]'"
 ):
     try:
         db.execute(statement)
@@ -92,13 +93,12 @@ schedule, list_scheduled, cancel_scheduled, add_auto_reply, list_auto_replies,
 delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
-triggers_any,triggers_all,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
+triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
 reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,
 poll_question,poll_options,poll_option,latitude,longitude,contact_phone,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
-ask a question. For send, reply, forward, media, group/channel administration, and
-destructive changes, prepare a confirmation before doing it. Never expose secrets.
+ask a question. For automatic replies, target may be one group/channel name or public t.me link, or targets may contain several joined groups/channels. If no target is specified, the rule applies to all joined groups/channels. Never auto-join private invite links to create a rule. Confirm automation creation by showing its scope, trigger, and exact reply. For send, reply, forward, media, group/channel administration, and destructive changes, prepare a confirmation before doing it. Never expose secrets.
 For casual conversation use chat. Return JSON only."""
 
 
@@ -185,13 +185,19 @@ async def resolve(target):
     target = str(target or "").strip()
     if not target:
         raise ValueError("Which person or chat do you mean?")
-    if target.startswith("https://t.me/"):
-        target = target.rstrip("/").split("/")[-1]
-    if target.startswith("@") or re.fullmatch(r"\+?\d{7,16}", target):
+    # Public t.me links resolve as usernames. Private invite links are not
+    # silently joined as a side effect of looking up an automation target.
+    link = re.match(r"^(?:https?://)?(?:www\\.)?t\\.me/([^/?#]+)", target, re.IGNORECASE)
+    if link:
+        slug = link.group(1)
+        if slug.startswith("+") or slug.casefold().startswith("joinchat"):
+            raise ValueError("That is a private invite link. Join it yourself first, then select the joined chat by name.")
+        target = "@" + slug.lstrip("@")
+    if target.startswith("@") or re.fullmatch(r"\\+?\\d{7,16}", target):
         try:
             return await account.get_entity(target)
         except Exception:
-            if re.fullmatch(r"\+?\d{7,16}", target):
+            if re.fullmatch(r"\\+?\\d{7,16}", target):
                 raise ValueError("Telegram could not resolve that number. Save it as a contact first or use their username.")
             raise
     if target.lstrip("-").isdigit():
@@ -812,7 +818,6 @@ async def run_action(obj):
         reply = str(obj.get("text", obj.get("reply", ""))).strip()
         rid = int(obj.get("rule_id") or 0)
         first_only = 1 if obj.get("first_only") else 0
-        peer = str(obj.get("target", "")).strip()
         any_terms = obj.get("triggers_any") or ([keyword] if keyword else [])
         all_terms = obj.get("triggers_all") or []
         if isinstance(any_terms, str): any_terms = [v.strip() for v in any_terms.split(",") if v.strip()]
@@ -822,14 +827,46 @@ async def run_action(obj):
                       "require_number":bool(obj.get("require_number")),
                       "exact":bool(obj.get("exact_match"))}
         cooldown = max(30, min(86400, int(obj.get("cooldown_seconds") or 60)))
+        target_input = obj.get("targets", obj.get("target"))
+        scope_ids, scope_names = None, []
+        if target_input is not None:
+            raw_targets = target_input if isinstance(target_input, list) else [target_input]
+            flattened = []
+            for value in raw_targets:
+                if isinstance(value, str):
+                    flattened.extend([part.strip() for part in value.split(";") if part.strip()])
+                elif value:
+                    flattened.append(str(value).strip())
+            if not flattened:
+                return "I couldn't read the target chat. Send a group/channel name or public t.me link."
+            scope_ids, joined = [], {}
+            async for dialog in account.iter_dialogs():
+                if is_group_or_channel(dialog.entity):
+                    joined[peer_key(dialog.entity)] = dialog.entity
+            for target_value in flattened:
+                entity = await resolve(target_value)
+                if not is_group_or_channel(entity):
+                    raise ValueError(f"{display_name(entity)} is not a group or channel. Automation targets must be groups/channels.")
+                key = peer_key(entity)
+                if key not in joined:
+                    raise ValueError(f"{display_name(entity)} is not among your joined chats. Join it first, then create the rule.")
+                if key not in scope_ids:
+                    scope_ids.append(key)
+                    scope_names.append(display_name(entity))
         if action == "add_auto_reply":
             if not (conditions["any"] or conditions["all"] or conditions["require_number"]) or not reply:
                 return "Describe a trigger condition and provide the exact reply."
             stored_keyword = keyword or " | ".join(conditions["any"] + conditions["all"]) or "[condition]"
-            cur = db.execute("INSERT INTO auto_replies(keyword,reply,first_only,peer,conditions_json,cooldown_seconds) VALUES(?,?,?,?,?,?)",
-                             (stored_keyword, reply, first_only, peer, json.dumps(conditions), cooldown))
-            db.commit()
-            return f"Automation rule #{cur.lastrowid} created for all joined groups/channels unless a target was specified."
+            set_pending("create_auto_reply", keyword=stored_keyword, reply=reply,
+                        first_only=first_only, scope_json=json.dumps(scope_ids or []),
+                        conditions_json=json.dumps(conditions), cooldown_seconds=cooldown,
+                        scope_label=", ".join(scope_names) if scope_names else "all joined groups/channels")
+            return ("Confirm automatic reply rule?\\n"
+                    f"Where: {', '.join(scope_names) if scope_names else 'all joined groups/channels'}\\n"
+                    f"When: {', '.join(conditions['any']) or 'no any-trigger'}"
+                    f"{' AND ' + ', '.join(conditions['all']) if conditions['all'] else ''}"
+                    f"{' AND a number is present' if conditions['require_number'] else ''}\\n"
+                    f"Reply: {reply}\\nCooldown: {cooldown}s. Reply yes or cancel.")
         fields, values = [], []
         if keyword:
             fields.append("keyword=?"); values.append(keyword)
@@ -837,8 +874,9 @@ async def run_action(obj):
             fields.append("reply=?"); values.append(reply)
         if "first_only" in obj:
             fields.append("first_only=?"); values.append(first_only)
-        if "target" in obj:
-            fields.append("peer=?"); values.append(peer)
+        if target_input is not None:
+            fields.append("scope_json=?"); values.append(json.dumps(scope_ids or []))
+            fields.append("peer=?"); values.append("")
         if any(k in obj for k in ("triggers_any","triggers_all","require_number","exact_match")):
             fields.append("conditions_json=?"); values.append(json.dumps(conditions))
         if "cooldown_seconds" in obj:
@@ -851,11 +889,18 @@ async def run_action(obj):
         return "Automatic reply updated." if cur.rowcount else "I couldn't find that rule."
     if action == "list_auto_replies":
         rows = db.execute("SELECT * FROM auto_replies ORDER BY id").fetchall()
-        return "\n\n".join(
-            f"#{r['id']} | {'ON' if r['enabled'] else 'OFF'} | first-only: {'yes' if r['first_only'] else 'no'}"
-            f"\nTarget: {r['peer'] or 'all chats'}\nKeyword: {r['keyword']}\nReply: {r['reply']}"
-            for r in rows
-        ) or "No automatic replies configured."
+        formatted = []
+        for r in rows:
+            try:
+                scope = json.loads(r["scope_json"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                scope = []
+            target_label = ", ".join(str(v) for v in scope) if scope else (str(r["peer"] or "") or "all joined groups/channels")
+            formatted.append(
+                f"#{r['id']} | {'ON' if r['enabled'] else 'OFF'} | first-only: {'yes' if r['first_only'] else 'no'}"
+                f"\\nTarget(s): {target_label}\\nTrigger: {r['keyword']}\\nReply: {r['reply']}"
+            )
+        return "\\n\\n".join(formatted) or "No automatic replies configured."
     if action == "delete_auto_reply":
         rid = int(obj.get("rule_id") or 0)
         cur = db.execute("DELETE FROM auto_replies WHERE id=?", (rid,))
@@ -872,6 +917,14 @@ async def run_action(obj):
 
 async def execute_confirmed(item):
     kind = item["kind"]
+    if kind == "create_auto_reply":
+        cur = db.execute(
+            "INSERT INTO auto_replies(keyword,reply,first_only,peer,conditions_json,cooldown_seconds,scope_json) VALUES(?,?,?,?,?,?,?)",
+            (item["keyword"], item["reply"], item["first_only"], "",
+             item["conditions_json"], item["cooldown_seconds"], item["scope_json"])
+        )
+        db.commit()
+        return f"Automatic reply rule #{cur.lastrowid} created for {item['scope_label']}."
     if kind == "create_folder":
         folder = types.DialogFilter(
             id=item["folder_id"],
@@ -1154,8 +1207,16 @@ async def inbound_auto_reply(event):
                        (peer, datetime.now(timezone.utc).isoformat()))
             db.commit()
         for rule in rows:
+            try:
+                scoped_ids = json.loads(rule["scope_json"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                scoped_ids = []
             scope = str(rule["peer"] or "").casefold()
-            if scope and scope not in (peer.casefold(), username, "@" + username):
+            # Canonical peer IDs support one rule targeting several chats.
+            # Existing username/ID-based rules remain supported.
+            if scoped_ids and peer not in [str(value) for value in scoped_ids]:
+                continue
+            if not scoped_ids and scope and scope not in (peer.casefold(), username, "@" + username):
                 continue
             try:
                 cond = json.loads(rule["conditions_json"] or "{}")
