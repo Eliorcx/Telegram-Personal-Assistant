@@ -79,7 +79,7 @@ Groq is only the language/voice understanding provider; never claim an action ha
 Allowed actions:
 chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chats,
 list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
-statistics, list_folders, list_stickers,
+statistics, list_folders, list_stickers, list_blocked, chat_info, pinned_messages, list_admins, message_link,
 set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
 delete_profile_photo, history, search, send, send_media, reply, edit, delete, forward,
 pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
@@ -308,6 +308,35 @@ async def run_action(obj):
         return "\\n\\n".join(
             f"{getattr(s, 'title', 'Sticker pack')} | {getattr(s, 'short_name', '')}"
             for s in getattr(result, "sets", [])[:100]) or "No sticker packs were returned."
+    if action == "list_blocked":
+        result = await account(functions.contacts.GetBlockedRequest(offset=0, limit=100))
+        users = {u.id: u for u in getattr(result, "users", [])}
+        rows = []
+        for blocked in getattr(result, "blocked", []):
+            user_id = getattr(getattr(blocked, "peer", None), "user_id", None)
+            user = users.get(user_id)
+            if user:
+                rows.append(f"{display_name(user)} | ID: {user.id}" +
+                            (f" | @{user.username}" if user.username else ""))
+        return "\\n\\n".join(rows) or "No blocked users were returned."
+    if action == "chat_info":
+        entity = await resolve(target_text)
+        info = [f"Name: {display_name(entity)}", f"Telegram ID: {entity.id}",
+                f"Type: {entity.__class__.__name__}"]
+        username = getattr(entity, "username", None)
+        if username:
+            info.append(f"Username: @{username}")
+        async for dialog in account.iter_dialogs():
+            if dialog.entity.id == entity.id and dialog.entity.__class__ is entity.__class__:
+                info.extend([f"Unread messages: {dialog.unread_count}",
+                             f"Pinned: {'yes' if dialog.pinned else 'no'}",
+                             f"Folder ID: {getattr(dialog, 'folder_id', 0) or 0}"])
+                if dialog.date:
+                    info.append(f"Last activity: {dialog.date.strftime('%Y-%m-%d %H:%M')}")
+                break
+        if hasattr(entity, "participants_count"):
+            info.append(f"Members/subscribers: {entity.participants_count}")
+        return "\\n".join(info)
     if action == "profile":
         me = await account.get_me()
         full = await account(functions.users.GetFullUserRequest(me))
@@ -383,7 +412,8 @@ async def run_action(obj):
                   "download_media", "join", "leave", "mute", "unmute", "mark_read",
                   "mark_unread", "archive", "unarchive", "add_member", "remove_member",
                   "promote_admin", "set_chat_title", "set_chat_about", "invite_link",
-                  "list_participants", "save_message", "draft"):
+                  "list_participants", "list_admins", "pinned_messages", "message_link",
+                  "save_message", "draft"):
         entity = await resolve(target_text) if target_text and action not in ("save_message",) else None
         if action == "send":
             text_value = str(obj.get("text", "")).strip()
@@ -485,6 +515,23 @@ async def run_action(obj):
                 rows.append(f"{display_name(person)} | ID: {person.id}" +
                             (f" | @{person.username}" if person.username else ""))
             return "\n\n".join(rows) or "No participants returned, or Telegram does not allow listing them."
+        if action == "list_admins":
+            rows = []
+            async for person in account.iter_participants(
+                    entity, filter=types.ChannelParticipantsAdmins(), limit=200):
+                rows.append(f"{display_name(person)} | ID: {person.id}" +
+                            (f" | @{person.username}" if person.username else ""))
+            return "\\n\\n".join(rows) or "No administrators returned, or Telegram does not expose this list."
+        if action == "pinned_messages":
+            messages = await account.get_messages(
+                entity, limit=100, filter=types.InputMessagesFilterPinned())
+            return "\\n\\n".join(format_message(m) for m in reversed(messages)) or "No pinned messages found."
+        if action == "message_link":
+            message = await find_message(entity, obj)
+            username = getattr(entity, "username", None)
+            if username:
+                return f"Message link: https://t.me/{username}/{message.id}"
+            return f"Message ID: {message.id}. Telegram does not expose a public link for this private chat."
         if action == "save_message":
             text_value = str(obj.get("text", "")).strip()
             if not text_value:
