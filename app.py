@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS auto_replies (
 CREATE TABLE IF NOT EXISTS auto_reply_seen (
  peer TEXT PRIMARY KEY, first_seen TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS automation_fires (
+ rule_id INTEGER NOT NULL, message_key TEXT NOT NULL, fired_at TEXT NOT NULL,
+ PRIMARY KEY(rule_id,message_key)
+);
 CREATE TABLE IF NOT EXISTS action_log (
  id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL,
  target TEXT NOT NULL DEFAULT '', result TEXT NOT NULL, created_at TEXT NOT NULL
@@ -55,7 +59,9 @@ CREATE TABLE IF NOT EXISTS action_log (
 # Safe schema upgrades for existing databases.
 for statement in (
     "ALTER TABLE auto_replies ADD COLUMN first_only INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE auto_replies ADD COLUMN peer TEXT NOT NULL DEFAULT ''"
+    "ALTER TABLE auto_replies ADD COLUMN peer TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE auto_replies ADD COLUMN conditions_json TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE auto_replies ADD COLUMN cooldown_seconds INTEGER NOT NULL DEFAULT 60"
 ):
     try:
         db.execute(statement)
@@ -70,6 +76,7 @@ Groq is only the language/voice understanding provider; never claim an action ha
 Allowed actions:
 chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chats,
 list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
+statistics, list_folders, list_stickers,
 set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
 delete_profile_photo, history, search, send, send_media, reply, edit, delete, forward,
 pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
@@ -80,6 +87,7 @@ schedule, list_scheduled, cancel_scheduled, add_auto_reply, list_auto_replies,
 delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
 Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,
 last_name,schedule_at,scheduled_id,keyword,rule_id,about,username,message_id,
+triggers_any,triggers_all,require_number,exact_match,cooldown_seconds,
 reaction,session_hash,member,group_title,channel_title,description,voice.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
@@ -274,6 +282,29 @@ async def run_action(obj):
             when = dialog.date.strftime("%Y-%m-%d %H:%M") if dialog.date else "unknown"
             rows.append(f"{display_name(dialog.entity)} | {when}")
         return "\n\n".join(rows) or "No recent conversations."
+    if action == "statistics":
+        totals = {"Actions recorded": db.execute("SELECT COUNT(*) FROM action_log").fetchone()[0],
+                  "Pending schedules": db.execute("SELECT COUNT(*) FROM scheduled WHERE status='pending'").fetchone()[0],
+                  "Enabled automation rules": db.execute("SELECT COUNT(*) FROM auto_replies WHERE enabled=1").fetchone()[0],
+                  "Automated replies sent": db.execute("SELECT COUNT(*) FROM automation_fires").fetchone()[0]}
+        chats = groups = channels = 0
+        async for d in account.iter_dialogs():
+            chats += 1
+            ent = d.entity
+            if getattr(ent, "broadcast", False): channels += 1
+            elif getattr(ent, "megagroup", False) or ent.__class__.__name__ == "Chat": groups += 1
+        totals.update({"Chats": chats, "Groups": groups, "Channels": channels})
+        return "\\n".join(f"{k}: {v}" for k,v in totals.items())
+    if action == "list_folders":
+        result = await account(functions.messages.GetDialogFiltersRequest())
+        return "\\n\\n".join(
+            f"{getattr(getattr(f, 'title', None), 'text', 'Folder')} | ID: {getattr(f, 'id', '?')}"
+            for f in getattr(result, "filters", [])) or "No custom folders were returned."
+    if action == "list_stickers":
+        result = await account(functions.messages.GetAllStickersRequest(hash=0))
+        return "\\n\\n".join(
+            f"{getattr(s, 'title', 'Sticker pack')} | {getattr(s, 'short_name', '')}"
+            for s in getattr(result, "sets", [])[:100]) or "No sticker packs were returned."
     if action == "profile":
         me = await account.get_me()
         full = await account(functions.users.GetFullUserRequest(me))
@@ -502,13 +533,23 @@ async def run_action(obj):
         rid = int(obj.get("rule_id") or 0)
         first_only = 1 if obj.get("first_only") else 0
         peer = str(obj.get("target", "")).strip()
+        any_terms = obj.get("triggers_any") or ([keyword] if keyword else [])
+        all_terms = obj.get("triggers_all") or []
+        if isinstance(any_terms, str): any_terms = [v.strip() for v in any_terms.split(",") if v.strip()]
+        if isinstance(all_terms, str): all_terms = [v.strip() for v in all_terms.split(",") if v.strip()]
+        conditions = {"any":[str(v).casefold() for v in any_terms],
+                      "all":[str(v).casefold() for v in all_terms],
+                      "require_number":bool(obj.get("require_number")),
+                      "exact":bool(obj.get("exact_match"))}
+        cooldown = max(30, min(86400, int(obj.get("cooldown_seconds") or 60)))
         if action == "add_auto_reply":
-            if not keyword or not reply:
-                return "Specify both the trigger keyword and the exact reply."
-            cur = db.execute("INSERT INTO auto_replies(keyword,reply,first_only,peer) VALUES(?,?,?,?)",
-                             (keyword, reply, first_only, peer))
+            if not (conditions["any"] or conditions["all"] or conditions["require_number"]) or not reply:
+                return "Describe a trigger condition and provide the exact reply."
+            stored_keyword = keyword or " | ".join(conditions["any"] + conditions["all"]) or "[condition]"
+            cur = db.execute("INSERT INTO auto_replies(keyword,reply,first_only,peer,conditions_json,cooldown_seconds) VALUES(?,?,?,?,?,?)",
+                             (stored_keyword, reply, first_only, peer, json.dumps(conditions), cooldown))
             db.commit()
-            return f"Automatic reply #{cur.lastrowid} created."
+            return f"Automation rule #{cur.lastrowid} created for all joined groups/channels unless a target was specified."
         fields, values = [], []
         if keyword:
             fields.append("keyword=?"); values.append(keyword)
@@ -518,6 +559,10 @@ async def run_action(obj):
             fields.append("first_only=?"); values.append(first_only)
         if "target" in obj:
             fields.append("peer=?"); values.append(peer)
+        if any(k in obj for k in ("triggers_any","triggers_all","require_number","exact_match")):
+            fields.append("conditions_json=?"); values.append(json.dumps(conditions))
+        if "cooldown_seconds" in obj:
+            fields.append("cooldown_seconds=?"); values.append(cooldown)
         if not fields:
             return "Provide a new keyword, reply, target, or first-message setting."
         values.append(rid)
@@ -650,7 +695,7 @@ async def execute_confirmed(item):
     if kind == "remove_member":
         entity, member = item["target"], item["member"]
         if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
-            await account(EditBannedRequest(entity, member, types.ChatBannedRights(until_date=None, view_messages=True)))
+            await account(functions.channels.EditBannedRequest(entity, member, types.ChatBannedRights(until_date=None, view_messages=True)))
         else:
             await account(functions.messages.DeleteChatUserRequest(entity, member))
         return "Member removed where Telegram permissions allow."
@@ -714,26 +759,54 @@ async def process_scheduled():
 
 
 async def inbound_auto_reply(event):
+    """Monitor incoming messages/posts in all joined groups and channels."""
     try:
-        if event.out or not event.raw_text or event.is_private is False and event.is_group is False:
+        if event.out or not event.raw_text or event.is_private:
+            return
+        chat = await event.get_chat()
+        if not (event.is_group or event.is_channel or getattr(chat, "broadcast", False)
+                or getattr(chat, "megagroup", False)):
             return
         peer = str(event.chat_id)
-        rows = db.execute(
-            "SELECT * FROM auto_replies WHERE enabled=1 ORDER BY id"
-        ).fetchall()
+        username = str(getattr(chat, "username", "") or "").casefold()
+        body = event.raw_text.casefold()
+        rows = db.execute("SELECT * FROM auto_replies WHERE enabled=1 ORDER BY id").fetchall()
         seen = db.execute("SELECT 1 FROM auto_reply_seen WHERE peer=?", (peer,)).fetchone()
         if not seen:
             db.execute("INSERT OR IGNORE INTO auto_reply_seen(peer,first_seen) VALUES(?,?)",
                        (peer, datetime.now(timezone.utc).isoformat()))
             db.commit()
         for rule in rows:
-            if rule["peer"] and rule["peer"].casefold() not in (peer.casefold(), str(getattr(event.chat, "username", "")).casefold()):
+            scope = str(rule["peer"] or "").casefold()
+            if scope and scope not in (peer.casefold(), username, "@" + username):
                 continue
             if rule["first_only"] and seen:
                 continue
-            if rule["keyword"] in event.raw_text.casefold():
-                await event.respond(rule["reply"])
-                break
+            try:
+                cond = json.loads(rule["conditions_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                cond = {"any":[rule["keyword"]], "all":[]}
+            any_terms, all_terms = cond.get("any") or [], cond.get("all") or []
+            exact = bool(cond.get("exact"))
+            any_ok = not any_terms or any((body == t if exact else t in body) for t in any_terms)
+            all_ok = all((body == t if exact else t in body) for t in all_terms)
+            number_ok = not cond.get("require_number") or bool(re.search(r"(?<!\\w)\\d+(?!\\w)", body))
+            if not (any_ok and all_ok and number_ok):
+                continue
+            message_key = f"{peer}:{event.id}"
+            cur = db.execute("INSERT OR IGNORE INTO automation_fires(rule_id,message_key,fired_at) VALUES(?,?,?)",
+                             (rule["id"], message_key, datetime.now(timezone.utc).isoformat()))
+            if cur.rowcount == 0:
+                continue
+            previous = db.execute("SELECT fired_at FROM automation_fires WHERE rule_id=? AND message_key<>? ORDER BY fired_at DESC LIMIT 1",
+                                  (rule["id"], message_key)).fetchone()
+            if previous and (datetime.now(timezone.utc)-datetime.fromisoformat(previous["fired_at"])).total_seconds() < int(rule["cooldown_seconds"] or 60):
+                db.execute("DELETE FROM automation_fires WHERE rule_id=? AND message_key=?", (rule["id"], message_key))
+                db.commit()
+                continue
+            db.commit()
+            await event.reply(rule["reply"])
+            break
     except Exception:
         log.exception("Automatic reply failed")
 
@@ -861,7 +934,8 @@ async def health(request):
         "personal_account_connected": bool(account and account.is_connected()),
         "groq_configured": bool(GROQ_API_KEY),
         "features": ["messaging", "contacts", "groups", "channels", "media",
-                     "reactions", "profile", "sessions", "scheduling", "auto_replies"]
+                     "reactions", "profile", "sessions", "scheduling", "auto_replies",
+                     "global_group_channel_automation", "statistics", "folder_listing", "sticker_pack_listing"]
     })
 
 
