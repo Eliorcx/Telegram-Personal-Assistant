@@ -837,22 +837,43 @@ async def run_action(obj):
                     flattened.extend([part.strip() for part in value.split(";") if part.strip()])
                 elif value:
                     flattened.append(str(value).strip())
+            all_scopes = {"all", "all groups", "all channels", "all groups and channels",
+                          "all joined groups", "all joined channels", "all joined groups and channels",
+                          "every group", "every channel", "every group and channel"}
             if not flattened:
                 return "I couldn't read the target chat. Send a group/channel name or public t.me link."
-            scope_ids, joined = [], {}
-            async for dialog in account.iter_dialogs():
-                if is_group_or_channel(dialog.entity):
-                    joined[peer_key(dialog.entity)] = dialog.entity
-            for target_value in flattened:
-                entity = await resolve(target_value)
-                if not is_group_or_channel(entity):
-                    raise ValueError(f"{display_name(entity)} is not a group or channel. Automation targets must be groups/channels.")
-                key = peer_key(entity)
-                if key not in joined:
-                    raise ValueError(f"{display_name(entity)} is not among your joined chats. Join it first, then create the rule.")
-                if key not in scope_ids:
-                    scope_ids.append(key)
-                    scope_names.append(display_name(entity))
+            if len(flattened) == 1 and flattened[0].casefold() not in all_scopes:
+                scope_ids, joined = [], {}
+                async for dialog in account.iter_dialogs():
+                    if is_group_or_channel(dialog.entity):
+                        joined[peer_key(dialog.entity)] = dialog.entity
+                for target_value in flattened:
+                    entity = await resolve(target_value)
+                    if not is_group_or_channel(entity):
+                        raise ValueError(f"{display_name(entity)} is not a group or channel. Automation targets must be groups/channels.")
+                    key = peer_key(entity)
+                    if key not in joined:
+                        raise ValueError(f"{display_name(entity)} is not among your joined chats. Join it first, then create the rule.")
+                    if key not in scope_ids:
+                        scope_ids.append(key)
+                        scope_names.append(display_name(entity))
+            elif any(value.casefold() in all_scopes for value in flattened):
+                scope_ids = []
+            else:
+                scope_ids, joined = [], {}
+                async for dialog in account.iter_dialogs():
+                    if is_group_or_channel(dialog.entity):
+                        joined[peer_key(dialog.entity)] = dialog.entity
+                for target_value in flattened:
+                    entity = await resolve(target_value)
+                    if not is_group_or_channel(entity):
+                        raise ValueError(f"{display_name(entity)} is not a group or channel. Automation targets must be groups/channels.")
+                    key = peer_key(entity)
+                    if key not in joined:
+                        raise ValueError(f"{display_name(entity)} is not among your joined chats. Join it first, then create the rule.")
+                    if key not in scope_ids:
+                        scope_ids.append(key)
+                        scope_names.append(display_name(entity))
         if action == "add_auto_reply":
             if not (conditions["any"] or conditions["all"] or conditions["require_number"]) or not reply:
                 return "Describe a trigger condition and provide the exact reply."
@@ -890,12 +911,16 @@ async def run_action(obj):
     if action == "list_auto_replies":
         rows = db.execute("SELECT * FROM auto_replies ORDER BY id").fetchall()
         formatted = []
+        chat_names = {}
+        async for dialog in account.iter_dialogs():
+            if is_group_or_channel(dialog.entity):
+                chat_names[peer_key(dialog.entity)] = display_name(dialog.entity)
         for r in rows:
             try:
                 scope = json.loads(r["scope_json"] or "[]")
             except (TypeError, json.JSONDecodeError):
                 scope = []
-            target_label = ", ".join(str(v) for v in scope) if scope else (str(r["peer"] or "") or "all joined groups/channels")
+            target_label = ", ".join(chat_names.get(str(v), str(v)) for v in scope) if scope else (str(r["peer"] or "") or "all joined groups/channels")
             formatted.append(
                 f"#{r['id']} | {'ON' if r['enabled'] else 'OFF'} | first-only: {'yes' if r['first_only'] else 'no'}"
                 f"\\nTarget(s): {target_label}\\nTrigger: {r['keyword']}\\nReply: {r['reply']}"
