@@ -262,6 +262,37 @@ async def list_dialogs(action):
     return "\n\n".join(rows) if rows else "No matching conversations found."
 
 
+
+def is_group_or_channel(entity):
+    return bool(getattr(entity, "broadcast", False) or
+                getattr(entity, "megagroup", False) or
+                entity.__class__.__name__ == "Chat")
+
+
+def has_admin_right(entity, right):
+    if getattr(entity, "creator", False):
+        return True
+    rights = getattr(entity, "admin_rights", None)
+    return bool(rights and getattr(rights, right, False))
+
+
+async def eligible_admin_chats(right):
+    """Return only joined groups/channels where this account has the requested right."""
+    found = []
+    async for dialog in account.iter_dialogs():
+        entity = dialog.entity
+        if is_group_or_channel(entity) and has_admin_right(entity, right):
+            found.append(entity)
+    return found
+
+
+def admin_chat_choices(chats):
+    return "\\n\\n".join(
+        f"{i}. {display_name(entity)}" +
+        (f" | @{entity.username}" if getattr(entity, "username", None) else "")
+        for i, entity in enumerate(chats, 1)
+    )
+
 def set_pending(kind, **values):
     global pending
     pending = {"kind": kind, **values}
@@ -514,6 +545,35 @@ async def run_action(obj):
             return "Send the new profile photo here. I'll ask for confirmation before applying it."
         set_pending("delete_profile_photo")
         return "Confirm deleting your current Telegram profile photo? Reply yes or no."
+
+    # Channel/group identity settings use a permission-filtered picker.
+    # The account never offers chats where it lacks change_info.
+    if action in ("set_chat_title", "set_chat_about"):
+        chats = await eligible_admin_chats("change_info")
+        if target_text:
+            entity = await resolve(target_text)
+            if not is_group_or_channel(entity) or not has_admin_right(entity, "change_info"):
+                return "Your account does not have permission to change information in that group or channel."
+        else:
+            if not chats:
+                return "I couldn't find any groups or channels where your account has permission to change information."
+            set_pending("select_admin_chat", action=action, candidates=chats)
+            label = "new name" if action == "set_chat_title" else "new description"
+            return "Choose the group or channel to update. Only chats where your account has permission are shown:\\n\\n" + admin_chat_choices(chats) + "\\n\\nReply with the number or exact chat name. Say cancel to stop."
+        if action == "set_chat_title":
+            value = str(obj.get("text", obj.get("group_title", obj.get("channel_title", "")))).strip()
+            if not value:
+                set_pending("await_admin_value", action=action, target=entity)
+                return f"What new name should I set for {display_name(entity)}?"
+            set_pending("set_chat_title", target=entity, title=value)
+            return f"Confirm changing the name of {display_name(entity)} to '{value}'? Reply yes or no."
+        value = str(obj.get("about", obj.get("text", obj.get("description", "")))).strip()
+        if not value:
+            set_pending("await_admin_value", action=action, target=entity)
+            return f"What new description should I set for {display_name(entity)}?"
+        set_pending("set_chat_about", target=entity, about=value)
+        return f"Confirm changing the description of {display_name(entity)}? Reply yes or no."
+
     if action in ("send", "send_media", "send_poll", "send_location", "send_contact", "vote_poll", "reply", "edit", "delete", "forward",
                   "pin_message", "unpin_message", "set_reaction", "clear_reaction",
                   "block_user", "unblock_user",
@@ -649,18 +709,6 @@ async def run_action(obj):
                 duration = 0
             set_pending(action, target=entity, member=member, until_seconds=duration)
             return f"Confirm {'restricting' if action == 'restrict_member' else 'removing restrictions from'} {display_name(member)}? Reply yes or no."
-        if action == "set_chat_title":
-            title = str(obj.get("text", obj.get("group_title", obj.get("channel_title", "")))).strip()
-            if not title:
-                return "What should the new group or channel title be?"
-            set_pending("set_chat_title", target=entity, title=title)
-            return f"Confirm changing the title of {display_name(entity)} to {title}? Reply yes or no."
-        if action == "set_chat_about":
-            about = str(obj.get("about", obj.get("text", ""))).strip()
-            if not about:
-                return "What should the new group or channel description be?"
-            set_pending("set_chat_about", target=entity, about=about)
-            return f"Confirm updating the description of {display_name(entity)}? Reply yes or no."
         if action == "invite_link":
             result = await account(functions.messages.ExportChatInviteRequest(entity))
             return f"Invite link: {result.link}"
@@ -1025,14 +1073,19 @@ async def execute_confirmed(item):
         return "Admin promotion request completed where permissions allow."
     if kind == "set_chat_title":
         entity = item["target"]
+        if not is_group_or_channel(entity) or not has_admin_right(entity, "change_info"):
+            raise PermissionError("Your account no longer has permission to change this chat's name.")
         if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
             await account(functions.channels.EditTitleRequest(entity, item["title"]))
         else:
             await account(functions.messages.EditChatTitleRequest(entity, item["title"]))
-        return "Chat title updated."
+        return f"Name changed successfully: {display_name(entity)}."
     if kind == "set_chat_about":
-        await account(functions.channels.EditAboutRequest(item["target"], item["about"]))
-        return "Chat description updated where Telegram permits."
+        entity = item["target"]
+        if not is_group_or_channel(entity) or not has_admin_right(entity, "change_info"):
+            raise PermissionError("Your account no longer has permission to change this chat's description.")
+        await account(functions.messages.EditChatAboutRequest(peer=entity, about=item["about"]))
+        return f"Description updated successfully for {display_name(entity)}."
     if kind in ("create_group", "create_channel"):
         if kind == "create_channel":
             result = await account(functions.channels.CreateChannelRequest(title=item["title"], about=item["about"],
@@ -1159,6 +1212,55 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if not user or user.id != OWNER_ID:
         await message.reply_text("Unauthorized user.")
+        return
+
+    if pending and pending.get("kind") == "select_admin_chat":
+        if (text_value := (message.text or "").strip()).casefold() == "cancel":
+            pending = None
+            await message.reply_text("Cancelled. Nothing was changed.")
+            return
+        item = pending
+        candidates = item.get("candidates", [])
+        selected = None
+        if text_value.isdigit():
+            index = int(text_value) - 1
+            if 0 <= index < len(candidates):
+                selected = candidates[index]
+        else:
+            matches = [entity for entity in candidates
+                       if text_value.casefold() == display_name(entity).casefold()]
+            if len(matches) == 1:
+                selected = matches[0]
+        if selected is None:
+            await message.reply_text("I couldn't match that choice. Reply with one of the listed numbers or an exact chat name, or say cancel.")
+            return
+        pending = None
+        action = item["action"]
+        if action == "set_chat_title":
+            set_pending("await_admin_value", action=action, target=selected)
+            await message.reply_text(f"What new name should I set for {display_name(selected)}?")
+        else:
+            set_pending("await_admin_value", action=action, target=selected)
+            await message.reply_text(f"What new description should I set for {display_name(selected)}?")
+        return
+
+    if pending and pending.get("kind") == "await_admin_value":
+        value = (message.text or "").strip()
+        if value.casefold() == "cancel":
+            pending = None
+            await message.reply_text("Cancelled. Nothing was changed.")
+            return
+        if not value:
+            await message.reply_text("Please send the new value, or say cancel.")
+            return
+        item = pending
+        pending = None
+        if item["action"] == "set_chat_title":
+            set_pending("set_chat_title", target=item["target"], title=value)
+            await message.reply_text(f"Confirm changing the name of {display_name(item['target'])} to '{value}'? Reply yes or no.")
+        else:
+            set_pending("set_chat_about", target=item["target"], about=value)
+            await message.reply_text(f"Confirm changing the description of {display_name(item['target'])}? Reply yes or no.")
         return
 
     if pending and pending.get("kind") in ("await_media", "await_profile_photo"):
