@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import hashlib
+import hmac
 import os
 import re
 import sqlite3
@@ -39,6 +40,9 @@ log = logging.getLogger("telegram-personal-assistant")
 account: Optional[TelegramClient] = None
 pending = None
 login_task = None
+web_login_task = None
+web_login_state = {"status": "idle", "approval_url": "", "message": ""}
+web_login_client = None
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
@@ -2233,6 +2237,109 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         await message.reply_text(str(exc)[:1000])
 
 
+
+def _web_link_authorized(request):
+    configured = os.getenv("LINKING_ACCESS_KEY", "")
+    supplied = request.headers.get("X-Link-Key", "")
+    return bool(configured and supplied and hmac.compare_digest(configured, supplied))
+
+
+async def web_link_page(request):
+    return web.Response(text="""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Telegram Account Connection</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#10131b;color:#f4f5f7;font:16px system-ui,sans-serif;padding:20px}
+main{width:min(100%,430px);background:#1b2130;border:1px solid #30394c;border-radius:18px;padding:26px;box-shadow:0 18px 55px #0006}
+h1{font-size:24px;margin:0 0 8px}p{color:#b8c1d2;line-height:1.5}
+label{display:block;margin:20px 0 7px;font-size:14px;color:#d7deea}
+input{width:100%;padding:13px;border-radius:10px;border:1px solid #46516a;background:#111722;color:white;font-size:16px}
+button,a.action{display:block;width:100%;margin-top:14px;padding:13px;border:0;border-radius:10px;background:#637cf6;color:white;text-align:center;text-decoration:none;font-weight:700;font-size:16px;cursor:pointer}
+button:disabled{opacity:.55;cursor:wait}.muted{font-size:13px;color:#9ca8bb}.status{margin-top:18px;padding:13px;border-radius:10px;background:#111722;white-space:pre-wrap;overflow-wrap:anywhere}
+</style></head><body><main>
+<h1>Connect Telegram</h1>
+<p>Securely link your personal Telegram account to your assistant using Telegram's official login approval.</p>
+<label for="access">Website access key</label>
+<input id="access" type="password" autocomplete="current-password" placeholder="Enter your linking access key">
+<button id="connect">Connect</button>
+<div id="status" class="status" role="status">Not connected.</div>
+<a id="approve" class="action" hidden target="_blank" rel="noopener noreferrer">Approve in Telegram</a>
+<p class="muted">This page never asks for your Telegram login code or two-step verification password. Approve only a login you started yourself. Approval links expire after five minutes.</p>
+</main><script>
+const key=document.getElementById('access'),btn=document.getElementById('connect'),statusBox=document.getElementById('status'),approve=document.getElementById('approve');
+let timer=null;
+async function call(path,method='GET'){const r=await fetch(path,{method,headers:{'X-Link-Key':key.value,'Content-Type':'application/json'}});const d=await r.json();if(!r.ok)throw new Error(d.error||'Request failed');return d}
+btn.addEventListener('click',async()=>{clearInterval(timer);approve.hidden=true;btn.disabled=true;statusBox.textContent='Starting secure Telegram connection…';try{const d=await call('/api/link/start','POST');if(d.approval_url){approve.href=d.approval_url;approve.hidden=false;}statusBox.textContent=d.message||'Waiting for approval in Telegram…';timer=setInterval(async()=>{try{const st=await call('/api/link/status');statusBox.textContent=st.message||st.status;if(st.status==='connected'||st.status==='error'||st.status==='expired'){clearInterval(timer);btn.disabled=false;}}catch(e){clearInterval(timer);statusBox.textContent=e.message;btn.disabled=false;}},2000);}catch(e){statusBox.textContent=e.message;btn.disabled=false;}});
+</script></body></html>""", content_type="text/html")
+
+
+async def web_link_start(request):
+    global web_login_task, web_login_client, web_login_state, account
+    if not _web_link_authorized(request):
+        return web.json_response({"error": "Enter the correct website access key."}, status=401)
+    if not (TG_API_ID and TG_API_HASH):
+        return web.json_response({"error": "Telegram API settings are missing or invalid. Check API_ID and API_HASH."}, status=503)
+    if account and account.is_connected() and await account.is_user_authorized():
+        return web.json_response({"status": "connected", "message": "Connected successfully."})
+    if web_login_task and not web_login_task.done():
+        return web.json_response({"status": web_login_state["status"], "approval_url": web_login_state["approval_url"], "message": web_login_state["message"]})
+    if login_task and not login_task.done():
+        return web.json_response({"error": "A bot-based account-linking request is already active. Let it expire before starting website linking."}, status=409)
+    client = TelegramClient(StringSession(), TG_API_ID, TG_API_HASH)
+    try:
+        await client.connect()
+        qr_login = await client.qr_login()
+        web_login_client = client
+        web_login_state = {"status": "waiting", "approval_url": qr_login.url, "message": "Tap “Approve in Telegram”, then approve this login in your official Telegram app."}
+        web_login_task = asyncio.create_task(_finish_web_qr_login(client, qr_login))
+        return web.json_response(web_login_state)
+    except Exception as exc:
+        log.exception("Website QR account linking could not start")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        web_login_state = {"status": "error", "approval_url": "", "message": "Telegram rejected the API settings or could not start login. Check the API ID and matching API Hash."}
+        return web.json_response({"error": web_login_state["message"]}, status=502)
+
+
+async def _finish_web_qr_login(client, qr_login):
+    global account, web_login_state, web_login_client
+    try:
+        await qr_login.wait(timeout=300)
+        if not await client.is_user_authorized():
+            raise RuntimeError("Telegram did not authorize this login.")
+        save_linked_session(client.session.save())
+        account = client
+        account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
+        account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
+        web_login_state = {"status": "connected", "approval_url": "", "message": "Connected successfully. Return to your Telegram assistant bot."}
+        log.info("Personal Telegram account linked successfully through website.")
+    except SessionPasswordNeededError:
+        web_login_state = {"status": "error", "approval_url": "", "message": "Telegram requires an additional verification step that this QR flow cannot complete. No account was linked. Do not enter your password on this website."}
+        await client.disconnect()
+    except asyncio.TimeoutError:
+        web_login_state = {"status": "expired", "approval_url": "", "message": "The approval request expired. Start again to create a new one."}
+        await client.disconnect()
+    except Exception:
+        log.exception("Website QR account linking failed")
+        web_login_state = {"status": "error", "approval_url": "", "message": "Account linking failed. Check the deployment logs; no session was saved."}
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    finally:
+        web_login_client = None
+
+
+async def web_link_status(request):
+    if not _web_link_authorized(request):
+        return web.json_response({"error": "Enter the correct website access key."}, status=401)
+    if account and account.is_connected() and await account.is_user_authorized():
+        return web.json_response({"status": "connected", "message": "Connected successfully."})
+    return web.json_response(web_login_state)
+
+
 async def health(request):
     return web.json_response({
         "ok": True,
@@ -2267,8 +2374,10 @@ async def main():
     # No slash-command menu: owner uses ordinary natural-language messages.
     bot.add_handler(MessageHandler(filters.ALL, handle_owner_message))
     server = web.Application()
-    server.router.add_get("/", health)
+    server.router.add_get("/", web_link_page)
     server.router.add_get("/health", health)
+    server.router.add_post("/api/link/start", web_link_start)
+    server.router.add_get("/api/link/status", web_link_status)
     runner = web.AppRunner(server)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
