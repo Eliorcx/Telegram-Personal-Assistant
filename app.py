@@ -2005,8 +2005,8 @@ async def inbound_auto_reply(event):
                     return False
                 if exact:
                     return body == term
-                if re.fullmatch(r"[\\w]+", term, flags=re.UNICODE):
-                    return bool(re.search(r"(?<!\\w)" + re.escape(term) + r"(?!\\w)", body, flags=re.UNICODE))
+                if re.fullmatch(r"[\w]+", term, flags=re.UNICODE):
+                    return bool(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", body, flags=re.UNICODE))
                 return term in body
             any_ok = not any_terms or any(trigger_matches(t) for t in any_terms)
             all_ok = all(trigger_matches(t) for t in all_terms)
@@ -2099,7 +2099,7 @@ async def _finish_qr_login(client, qr_login, message):
         save_linked_session(client.session.save())
         account = client
         account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
-        account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
+        account._assistant_handlers_attached = True
         me = await account.get_me()
         await message.reply_text(
             "Your personal Telegram account is now connected.\n"
@@ -2513,6 +2513,9 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     text_value = (message.text or message.caption or "").strip()
+    if message.photo or message.document or message.video or message.audio or message.voice or message.animation:
+        await message.reply_text("Media tools are disabled. This assistant now handles connected-chat automation and automatic replies.")
+        return
     if message.photo:
         image_path = None
         try:
@@ -2667,11 +2670,11 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
             return
 
         multi_trigger = re.match(
-            r"^(?:if\\s+you\\s+hear|when\\s+someone\\s+says|if\\s+someone\\s+says)\\s+(.+?)\\s+reply\\s+with\\s+(.+)$",
+            r"^(?:if\s+you\s+hear|when\s+someone\s+says|if\s+someone\s+says)\s+(.+?)\s+reply\s+with\s+(.+)$",
             text_value, re.IGNORECASE
         )
         if multi_trigger:
-            triggers = [x.strip().strip("\\'\\\".,;:!?") for x in re.split(r",|\\bor\\b", multi_trigger.group(1), flags=re.IGNORECASE)]
+            triggers = [x.strip().strip(" '\".,;:!?") for x in re.split(r",|\bor\b", multi_trigger.group(1), flags=re.IGNORECASE)]
             triggers = [x.casefold() for x in triggers if x]
             reply_text = multi_trigger.group(2).strip()
             if triggers and reply_text:
@@ -2950,9 +2953,8 @@ async def health(request):
         "ok": True,
         "personal_account_connected": bool(account and account.is_connected()),
         "groq_configured": bool(GROQ_API_KEY),
-        "features": ["messaging", "contacts", "groups", "channels", "media",
-                     "reactions", "profile", "sessions", "scheduling", "auto_replies",
-                     "global_group_channel_automation", "private_english_translation", "image_understanding", "voice_reply_generation", "recurring_scheduling", "scheduled_message_editing", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log", "poll_management", "album_sending", "sticker_sending", "join_request_management", "chat_photo_management", "default_permissions", "privacy_exceptions", "discussion_group_management", "allowed_reactions", "prehistory_visibility", "draft_management"]
+        "features": ["account_linking", "account_reconnection", "chat_and_group_listing",
+                     "connected_chat_automation", "scoped_keyword_auto_replies"]
     })
 
 
@@ -2983,7 +2985,6 @@ async def maintain_personal_account():
             await account.get_me()
             if not getattr(account, "_assistant_handlers_attached", False):
                 account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
-                account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
                 account._assistant_handlers_attached = True
             delay = 5
             await asyncio.sleep(45)
@@ -3003,6 +3004,8 @@ async def maintain_personal_account():
 async def main():
     global account
     load_pending()
+    if pending and pending.get("kind") != "create_auto_reply":
+        clear_pending()
     if not BOT_TOKEN:
         raise RuntimeError("Set BOT_TOKEN in EthioDeploy.")
     stored_session = TG_SESSION or load_linked_session()
@@ -3010,16 +3013,18 @@ async def main():
         log.info("Personal Telegram account is not linked yet. The owner can link it from the website.")
     else:
         account = TelegramClient(StringSession(stored_session), TG_API_ID, TG_API_HASH)
-        await account.connect()
-        if await account.is_user_authorized():
-            account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
-            account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
-            account._assistant_handlers_attached = True
-            log.info("Personal Telegram account connected using the existing saved session.")
-        else:
-            await account.disconnect()
-            account = None
-            log.error("Stored Telegram session is not authorized; no new session was created.")
+        try:
+            await account.connect()
+            if await account.is_user_authorized():
+                account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
+                account._assistant_handlers_attached = True
+                log.info("Personal Telegram account connected using the existing saved session.")
+            else:
+                await account.disconnect()
+                account = None
+                log.error("Stored Telegram session is not authorized; no new session was created.")
+        except Exception:
+            log.exception("Initial Telegram connection failed; the service will stay online and retry the saved session.")
     bot = Application.builder().token(BOT_TOKEN).build()
     # No slash-command menu: owner uses ordinary natural-language messages.
     bot.add_handler(MessageHandler(filters.ALL, handle_owner_message))
@@ -3037,15 +3042,13 @@ async def main():
     await bot.initialize()
     await bot.start()
     await bot.updater.start_polling()
-    scheduler = asyncio.create_task(process_scheduled())
     account_guard = asyncio.create_task(maintain_personal_account())
     log.info("Telegram chat automation assistant is running.")
     try:
         await asyncio.Event().wait()
     finally:
-        scheduler.cancel()
         account_guard.cancel()
-        await asyncio.gather(scheduler, account_guard, return_exceptions=True)
+        await asyncio.gather(account_guard, return_exceptions=True)
         await bot.updater.stop()
         await bot.stop()
         await bot.shutdown()
