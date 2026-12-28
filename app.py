@@ -1389,14 +1389,14 @@ async def run_action(obj):
                     flattened.append(str(value).strip())
             all_scopes = {"all", "all groups", "all channels", "all groups and channels",
                           "all joined groups", "all joined channels", "all joined groups and channels",
-                          "every group", "every channel", "every group and channel"}
+                          "every group", "every channel", "every group and channel",
+                          "all connected chats", "all connected groups and chats", "every connected chat"}
             if not flattened:
                 return "I couldn't read the target chat. Send a group/channel name or public t.me link."
             if len(flattened) == 1 and flattened[0].casefold() not in all_scopes:
                 scope_ids, joined = [], {}
                 async for dialog in account.iter_dialogs():
-                    if is_group_or_channel(dialog.entity):
-                        joined[peer_key(dialog.entity)] = dialog.entity
+                    joined[peer_key(dialog.entity)] = dialog.entity
                 for target_value in flattened:
                     entity = await resolve(target_value)
                     if not (is_group_or_channel(entity) or isinstance(entity, types.User)):
@@ -1412,12 +1412,11 @@ async def run_action(obj):
             else:
                 scope_ids, joined = [], {}
                 async for dialog in account.iter_dialogs():
-                    if is_group_or_channel(dialog.entity):
-                        joined[peer_key(dialog.entity)] = dialog.entity
+                    joined[peer_key(dialog.entity)] = dialog.entity
                 for target_value in flattened:
                     entity = await resolve(target_value)
-                    if not is_group_or_channel(entity):
-                        raise ValueError(f"{display_name(entity)} is not a group or channel. Automation targets must be groups/channels.")
+                    if not (is_group_or_channel(entity) or isinstance(entity, types.User)):
+                        raise ValueError(f"{display_name(entity)} is not a supported group, channel, or private chat.")
                     key = peer_key(entity)
                     if key not in joined:
                         raise ValueError(f"{display_name(entity)} is not among your joined chats. Join it first, then create the rule.")
@@ -1431,9 +1430,9 @@ async def run_action(obj):
             set_pending("create_auto_reply", keyword=stored_keyword, reply=reply,
                         first_only=first_only, scope_json=json.dumps(scope_ids or []),
                         conditions_json=json.dumps(conditions), cooldown_seconds=cooldown,
-                        scope_label=", ".join(scope_names) if scope_names else "all joined groups/channels")
+                        scope_label=", ".join(scope_names) if scope_names else "all connected chats")
             return ("Confirm automatic reply rule?\\n"
-                    f"Where: {', '.join(scope_names) if scope_names else 'all joined groups/channels'}\\n"
+                    f"Where: {', '.join(scope_names) if scope_names else 'all connected chats'}\\n"
                     f"When: {', '.join(conditions['any']) or 'no any-trigger'}"
                     f"{' AND ' + ', '.join(conditions['all']) if conditions['all'] else ''}"
                     f"{' AND a number is present' if conditions['require_number'] else ''}\\n"
@@ -2134,6 +2133,9 @@ async def begin_qr_account_link(message):
     if login_task and not login_task.done():
         await message.reply_text("A Telegram account-linking request is already waiting for approval. Finish it or wait for it to expire.")
         return
+    if account and not account.is_connected() and (TG_SESSION or load_linked_session()):
+        await message.reply_text("Your existing Telegram session is reconnecting. I will not create a second login session.")
+        return
     if account and account.is_connected() and await account.is_user_authorized():
         me = await account.get_me()
         await message.reply_text(f"Your personal Telegram account is already connected: {display_name(me)}.")
@@ -2530,21 +2532,7 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 except OSError: pass
         return
     if text_value.casefold().startswith(("speak:", "say aloud:", "voice reply:")):
-        speech_text = text_value.split(":", 1)[1].strip()
-        if not speech_text:
-            await message.reply_text("Tell me what text to speak after 'speak:'.")
-            return
-        speech_path = None
-        try:
-            speech_path = await groq_speak(speech_text)
-            with open(speech_path, "rb") as audio:
-                await message.reply_voice(voice=audio, caption="Generated voice reply")
-        except Exception as exc:
-            await message.reply_text(f"Could not generate a voice reply: {str(exc)[:250]}")
-        finally:
-            if speech_path:
-                try: os.unlink(speech_path)
-                except OSError: pass
+        await message.reply_text("Voice generation is disabled. This assistant is focused on connected-chat automation.")
         return
     if not text_value:
         # Voice notes are transcribed by Groq, never sent to a third-party provider.
