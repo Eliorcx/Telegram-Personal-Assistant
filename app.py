@@ -2836,3 +2836,122 @@ async def web_link_code(request):
         return _web_json_error("No active login request. Start again with your phone number.", 409)
     try:
         data = await request.json()
+        code = re.sub(r"\s+", "", str(data.get("code", "")))
+        if not re.fullmatch(r"\d{4,8}", code):
+            return _web_json_error("Enter the numeric code Telegram sent you.")
+        await web_login_client.sign_in(phone=web_login_phone, code=code,
+                                       phone_code_hash=web_login_phone_code_hash)
+        await _complete_web_login(web_login_client)
+        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+    except SessionPasswordNeededError:
+        web_login_state = {"status": "password_required", "message": "Telegram requires your two-step verification password to finish signing in."}
+        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        log.warning("Website Telegram code verification failed (%s).", type(exc).__name__)
+        return _web_json_error("Telegram did not accept that code. Check it and try again, or restart login.", 400)
+
+
+async def web_link_password(request):
+    global web_login_client
+    if _web_rate_limited(request):
+        return _web_json_error("Too many login attempts. Wait ten minutes before trying again.", 429)
+    if not web_login_client:
+        return _web_json_error("No active login request. Start again with your phone number.", 409)
+    try:
+        data = await request.json()
+        password = str(data.get("password", ""))
+        if not password or len(password) > 1024:
+            return _web_json_error("Enter your Telegram two-step verification password.")
+        await web_login_client.sign_in(password=password)
+        await _complete_web_login(web_login_client)
+        return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        log.warning("Website Telegram password verification failed (%s).", type(exc).__name__)
+        return _web_json_error("Telegram did not accept that password. Check it and try again.", 400)
+
+
+async def web_link_cancel(request):
+    global web_login_client, web_login_phone, web_login_phone_code_hash
+    if web_login_client:
+        try:
+            await web_login_client.disconnect()
+        except Exception:
+            pass
+    web_login_client = None
+    web_login_phone = ""
+    web_login_phone_code_hash = ""
+    return web.json_response({"status": "cancelled", "message": "Login cancelled."},
+                             headers={"Cache-Control": "no-store"})
+
+
+async def web_link_status(request):
+    if account and account.is_connected() and await account.is_user_authorized():
+        me = await account.get_me()
+        return web.json_response({"status": "connected", "message": "Connected as " + display_name(me) + "."},
+                                 headers={"Cache-Control": "no-store"})
+    return web.json_response(web_login_state, headers={"Cache-Control": "no-store"})
+
+
+async def health(request):
+    return web.json_response({
+        "ok": True,
+        "personal_account_connected": bool(account and account.is_connected()),
+        "groq_configured": bool(GROQ_API_KEY),
+        "features": ["messaging", "contacts", "groups", "channels", "media",
+                     "reactions", "profile", "sessions", "scheduling", "auto_replies",
+                     "global_group_channel_automation", "private_english_translation", "image_understanding", "voice_reply_generation", "recurring_scheduling", "scheduled_message_editing", "statistics", "folder_listing", "sticker_pack_listing", "media_search", "unread_mentions", "saved_messages", "voice_notes", "video_notes", "gif_sending", "invite_link_management", "slow_mode", "admin_activity_log", "poll_management", "album_sending", "sticker_sending", "join_request_management", "chat_photo_management", "default_permissions", "privacy_exceptions", "discussion_group_management", "allowed_reactions", "prehistory_visibility", "draft_management"]
+    })
+
+
+async def main():
+    global account
+    load_pending()
+    if not BOT_TOKEN:
+        raise RuntimeError("Set BOT_TOKEN in EthioDeploy.")
+    stored_session = TG_SESSION or load_linked_session()
+    if not (TG_API_ID and TG_API_HASH and stored_session):
+        log.info("Personal Telegram account is not linked yet. The owner can send /start to begin QR linking.")
+    else:
+        account = TelegramClient(StringSession(stored_session), TG_API_ID, TG_API_HASH)
+        await account.connect()
+        if await account.is_user_authorized():
+            account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
+            account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
+            log.info("Personal Telegram account connected.")
+        else:
+            await account.disconnect()
+            account = None
+            log.error("Telegram session is not authorized; account actions are disabled.")
+    bot = Application.builder().token(BOT_TOKEN).build()
+    # No slash-command menu: owner uses ordinary natural-language messages.
+    bot.add_handler(MessageHandler(filters.ALL, handle_owner_message))
+    server = web.Application()
+    server.router.add_get("/", web_link_page)
+    server.router.add_get("/health", health)
+    server.router.add_post("/api/link/start", web_link_start)
+    server.router.add_post("/api/link/code", web_link_code)
+    server.router.add_post("/api/link/password", web_link_password)
+    server.router.add_post("/api/link/cancel", web_link_cancel)
+    server.router.add_get("/api/link/status", web_link_status)
+    runner = web.AppRunner(server)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    await bot.initialize()
+    await bot.start()
+    await bot.updater.start_polling()
+    scheduler = asyncio.create_task(process_scheduled())
+    log.info("Telegram personal assistant is running.")
+    try:
+        await asyncio.Event().wait()
+    finally:
+        scheduler.cancel()
+        await bot.updater.stop()
+        await bot.stop()
+        await bot.shutdown()
+        await runner.cleanup()
+        if account:
+            await account.disconnect()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
