@@ -106,33 +106,20 @@ except sqlite3.OperationalError:
 db.execute("UPDATE scheduled SET status='failed' WHERE status='processing'")
 db.commit()
 
-INSTRUCTIONS = """You are the natural-language intent parser for an owner's personal Telegram account.
-Return exactly one JSON object. Do not invent names, IDs, phone numbers, dates, text, or URLs.
-The Telegram work is performed by the owner's authorized personal account through Telethon.
-Groq is only the language/voice understanding provider; never claim an action happened.
-Allowed actions:
-chat, clarify, list_chats, list_private, list_groups, list_channels, recent_chats,
-list_contacts, save_contact, delete_contact, rename_contact, profile, set_profile,
-statistics, list_folders, create_folder, edit_folder, delete_folder, add_chat_to_folder, remove_chat_from_folder, get_privacy, set_privacy, list_stickers, list_blocked, chat_info, pinned_messages, list_admins, message_link,
-list_topics, create_topic, close_topic, reopen_topic, delete_topic_history,
-send_poll, vote_poll, send_location, send_contact, restrict_member, unrestrict_member,
-set_username, list_sessions, revoke_session, profile_photo, set_profile_photo, block_user, unblock_user,
-delete_profile_photo, history, search, send, send_media, send_voice, send_video_note, send_gif, reply, edit, delete, forward,
-pin_message, unpin_message, set_reaction, clear_reaction, download_media, archive,
-unarchive, mute, unmute, mark_read, mark_unread, join, leave, create_group,
-create_channel, add_member, remove_member, promote_admin, set_chat_title,
-set_chat_about, invite_link, list_invite_links, revoke_invite_link, set_slow_mode, list_admin_log, list_participants, save_message, draft, search_media, unread_mentions, list_saved_messages,
-poll_results, close_poll, send_album, send_sticker, join_requests, approve_join_request, decline_join_request, set_chat_photo, set_hidden_prehistory, set_discussion_group, set_allowed_reactions, set_default_permissions, set_privacy_exception, list_message_reactions, save_draft, clear_draft,
-schedule, list_scheduled, cancel_scheduled, edit_scheduled, add_auto_reply, list_auto_replies,
-delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
-Fields: action,target,text,query,source,message_hint,question,reply,phone,first_name,reply_mode,mention_sender,quote_original,
-last_name,schedule_at,scheduled_id,repeat_seconds,keyword,rule_id,about,username,message_id,
-triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,folder_title,folder_id,privacy_key,privacy_value,
-reaction,session_hash,member,group_title,channel_title,description,voice,topic_id,topic_title,first_only,media_type,discussion_group,reaction_mode,reactions,exception_mode,enabled,send_messages,send_media,send_stickers,send_polls,embed_links,invite_users,pin_messages,change_info,
-poll_question,poll_options,poll_option,quiz,multiple_choice,correct_option,latitude,longitude,contact_phone,invite_link,seconds,,contact_first_name,contact_last_name,until_seconds.
-Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
-specific message, ask for a unique phrase or message ID. If the target is ambiguous,
-ask a question. For automatic replies, target may be one joined group, channel, or private chat, or targets may contain several joined chats. Each peer has independent matching and reply behavior. If no target is specified, the rule applies to all connected chats where the owner has enabled automation. Rules may target groups, channels, or private chats. Never auto-join private invite links to create a rule. Confirm automation creation by showing its scope, trigger, and exact reply. For replies, preserve the exact target message. If the owner does not specify whether to reply directly to that message or send a new standalone message, ask. If the owner does not specify whether to mention/tag the sender, ask. If the owner does not specify whether to quote the original message in the reply text, ask. Use reply_mode="threaded" for a Telegram reply attached to the original message and reply_mode="new" for a standalone message. mention_sender and quote_original must be booleans. Never invent message content or sender identity. For send, reply, forward, media, group/channel administration, and destructive changes, prepare a confirmation before doing it. Never expose secrets.
+INSTRUCTIONS = """You are the natural-language intent parser for a Telegram group and chat automation assistant.
+Return exactly one JSON object. Do not invent names, IDs, or text.
+Supported actions only:
+chat, clarify, list_chats, list_private, list_groups, list_channels,
+connect_all_groups, connect_all_chats, connect_chat, disconnect_chat, disconnect_all, list_connected,
+add_auto_reply, list_auto_replies, delete_auto_reply, enable_auto_reply, disable_auto_reply, edit_auto_reply.
+Fields: action,target,text,question,reply,keyword,triggers_any,triggers_all,targets,require_number,exact_match,cooldown_seconds,rule_id,first_only.
+The owner can connect one chat, all chats, or all groups. Automatic replies only run in chats explicitly connected by the owner.
+Each reply rule is scoped independently to its selected connected chats. If no target is specified, use all currently connected chats.
+For a request such as "if you hear DROP, ACCOUNT, AZA reply with <text>", create one rule that matches any of those terms.
+For one-word triggers, match whole words case-insensitively; for multiword triggers, match the phrase.
+When creating a rule, show its trigger, connected-chat scope, and exact reply, then ask for confirmation.
+If a matching rule already exists, ask whether the owner wants to edit it before changing it.
+Never send unrelated messages, bypass Telegram restrictions, or perform actions outside this list.
 For casual conversation use chat. Return JSON only."""
 
 
@@ -662,6 +649,14 @@ async def extended_execute_confirmed(item):
 
 async def run_action(obj):
     action = str(obj.get("action", ""))
+    allowed_actions = {
+        "chat", "clarify", "list_chats", "list_private", "list_groups", "list_channels",
+        "connect_all_groups", "connect_all_chats", "connect_chat", "disconnect_chat",
+        "disconnect_all", "list_connected", "add_auto_reply", "list_auto_replies",
+        "delete_auto_reply", "enable_auto_reply", "disable_auto_reply", "edit_auto_reply"
+    }
+    if action not in allowed_actions:
+        return "That feature is disabled. This assistant is focused on connected-chat automation."
     target_text = obj.get("target", "")
     if action in ("reply", "edit", "delete"):
         return await begin_message_picker(action, target_text)
@@ -694,6 +689,11 @@ async def run_action(obj):
         db.commit()
         label = "groups and channels" if action == "connect_all_groups" else "chats, groups, and channels"
         return f"Connected to {added} {label}. Automation is active simultaneously."
+    if action == "list_connected":
+        rows = db.execute("SELECT title,kind,peer FROM automation_connections ORDER BY kind,title").fetchall()
+        if not rows:
+            return "No chats are connected to automation yet."
+        return "\\n\\n".join(f"{row['title']} | {row['kind']} | {row['peer']}" for row in rows)
     if action in ("list_chats", "list_groups", "list_channels", "list_private"):
         return await list_dialogs(action)
     if action == "list_contacts":
@@ -1999,8 +1999,17 @@ async def inbound_auto_reply(event):
                 cond = {"any":[rule["keyword"]], "all":[]}
             any_terms, all_terms = cond.get("any") or [], cond.get("all") or []
             exact = bool(cond.get("exact"))
-            any_ok = not any_terms or any((body == t if exact else t in body) for t in any_terms)
-            all_ok = all((body == t if exact else t in body) for t in all_terms)
+            def trigger_matches(term):
+                term = str(term).casefold().strip()
+                if not term:
+                    return False
+                if exact:
+                    return body == term
+                if re.fullmatch(r"[\\w]+", term, flags=re.UNICODE):
+                    return bool(re.search(r"(?<!\\w)" + re.escape(term) + r"(?!\\w)", body, flags=re.UNICODE))
+                return term in body
+            any_ok = not any_terms or any(trigger_matches(t) for t in any_terms)
+            all_ok = all(trigger_matches(t) for t in all_terms)
             number_ok = not cond.get("require_number") or bool(re.search(r"(?<!\w)\d+(?!\w)", body))
             if not (any_ok and all_ok and number_ok):
                 continue
@@ -2639,23 +2648,41 @@ async def handle_owner_message(update: Update, context: ContextTypes.DEFAULT_TYP
         # Direct parser for the common "anyone who says X in GROUP, reply Y"
         # automation request. This avoids misclassifying rule creation as a
         # one-off reply workflow and keeps the rule setup in one turn.
-        auto_match = re.match(
-            r"^(?:any\s*body|anybody|anyone)\s+that\s+(?:say|says)\s+(.+?)\s+here\s+(https?://t\.me/\S+|@\w+)\s+reply\s+(.+)$",
-            text_value, re.IGNORECASE
-        )
-        if auto_match:
-            trigger_text = auto_match.group(1).strip()
-            group_target = auto_match.group(2).strip().rstrip(".,")
-            reply_text = auto_match.group(3).strip()
-            result = await run_action({
-                "action": "add_auto_reply",
-                "target": group_target,
-                "keyword": trigger_text.casefold(),
-                "triggers_any": [trigger_text.casefold()],
-                "text": reply_text
-            })
+        # Fast deterministic chat-automation commands.
+        if normalized in ("connect all groups", "connect to all groups", "connect all my groups", "connect to all my groups"):
+            result = await run_action({"action": "connect_all_groups"})
             await message.reply_text(str(result)[:4000])
             return
+        if normalized in ("connect all chats", "connect to all chats", "connect all my chats", "connect to all my chats"):
+            result = await run_action({"action": "connect_all_chats"})
+            await message.reply_text(str(result)[:4000])
+            return
+        if normalized in ("show connected chats", "list connected chats", "which chats are connected"):
+            result = await run_action({"action": "list_connected"})
+            await message.reply_text(str(result)[:4000])
+            return
+        if normalized in ("disconnect all", "disconnect all chats", "disconnect automation from all chats"):
+            result = await run_action({"action": "disconnect_all"})
+            await message.reply_text(str(result)[:4000])
+            return
+
+        multi_trigger = re.match(
+            r"^(?:if\\s+you\\s+hear|when\\s+someone\\s+says|if\\s+someone\\s+says)\\s+(.+?)\\s+reply\\s+with\\s+(.+)$",
+            text_value, re.IGNORECASE
+        )
+        if multi_trigger:
+            triggers = [x.strip().strip("\\'\\\".,;:!?") for x in re.split(r",|\\bor\\b", multi_trigger.group(1), flags=re.IGNORECASE)]
+            triggers = [x.casefold() for x in triggers if x]
+            reply_text = multi_trigger.group(2).strip()
+            if triggers and reply_text:
+                result = await run_action({
+                    "action": "add_auto_reply",
+                    "keyword": triggers[0],
+                    "triggers_any": triggers,
+                    "text": reply_text
+                })
+                await message.reply_text(str(result)[:4000])
+                return
 
         quick_action = None
         if normalized in ("randomly select one", "random select one", "pick one randomly", "choose one randomly"):
@@ -2929,6 +2956,50 @@ async def health(request):
     })
 
 
+async def maintain_personal_account():
+    """Reconnect the existing authorized Telethon session after transient drops."""
+    global account
+    delay = 5
+    while True:
+        try:
+            if account is None:
+                stored = TG_SESSION or load_linked_session()
+                if not stored or not (TG_API_ID and TG_API_HASH):
+                    await asyncio.sleep(15)
+                    continue
+                account = TelegramClient(StringSession(stored), TG_API_ID, TG_API_HASH)
+            if not account.is_connected():
+                log.warning("Personal Telegram connection dropped; reconnecting the saved session.")
+                await account.connect()
+            if not await account.is_user_authorized():
+                log.error("Saved Telegram session is no longer authorized. It must be linked again; no replacement session will be created.")
+                try:
+                    await account.disconnect()
+                except Exception:
+                    pass
+                account = None
+                await asyncio.sleep(60)
+                continue
+            await account.get_me()
+            if not getattr(account, "_assistant_handlers_attached", False):
+                account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
+                account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
+                account._assistant_handlers_attached = True
+            delay = 5
+            await asyncio.sleep(45)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Telegram connection monitor failed; retrying the existing session.")
+            try:
+                if account and account.is_connected():
+                    await account.disconnect()
+            except Exception:
+                pass
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+
+
 async def main():
     global account
     load_pending()
@@ -2936,18 +3007,19 @@ async def main():
         raise RuntimeError("Set BOT_TOKEN in EthioDeploy.")
     stored_session = TG_SESSION or load_linked_session()
     if not (TG_API_ID and TG_API_HASH and stored_session):
-        log.info("Personal Telegram account is not linked yet. The owner can send /start to begin QR linking.")
+        log.info("Personal Telegram account is not linked yet. The owner can link it from the website.")
     else:
         account = TelegramClient(StringSession(stored_session), TG_API_ID, TG_API_HASH)
         await account.connect()
         if await account.is_user_authorized():
             account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
             account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
-            log.info("Personal Telegram account connected.")
+            account._assistant_handlers_attached = True
+            log.info("Personal Telegram account connected using the existing saved session.")
         else:
             await account.disconnect()
             account = None
-            log.error("Telegram session is not authorized; account actions are disabled.")
+            log.error("Stored Telegram session is not authorized; no new session was created.")
     bot = Application.builder().token(BOT_TOKEN).build()
     # No slash-command menu: owner uses ordinary natural-language messages.
     bot.add_handler(MessageHandler(filters.ALL, handle_owner_message))
@@ -2966,11 +3038,14 @@ async def main():
     await bot.start()
     await bot.updater.start_polling()
     scheduler = asyncio.create_task(process_scheduled())
-    log.info("Telegram personal assistant is running.")
+    account_guard = asyncio.create_task(maintain_personal_account())
+    log.info("Telegram chat automation assistant is running.")
     try:
         await asyncio.Event().wait()
     finally:
         scheduler.cancel()
+        account_guard.cancel()
+        await asyncio.gather(scheduler, account_guard, return_exceptions=True)
         await bot.updater.stop()
         await bot.stop()
         await bot.shutdown()
