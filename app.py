@@ -2103,7 +2103,7 @@ async def _finish_qr_login(client, qr_login, message):
         await message.reply_text(
             "Your personal Telegram account is now connected.\n"
             f"Connected account: {display_name(me)}\n"
-            "Your existing assistant features are ready."
+            "Connected-chat automation is ready."
         )
         log.info("Personal Telegram account linked successfully.")
     except SessionPasswordNeededError:
@@ -2808,7 +2808,7 @@ async def _complete_web_login(client):
             pass
     account = client
     account.add_event_handler(inbound_auto_reply, events.NewMessage(incoming=True))
-    account.add_event_handler(translation_command, events.NewMessage(outgoing=True))
+    account._assistant_handlers_attached = True
     me = await account.get_me()
     web_login_client = None
     web_login_phone = ""
@@ -2826,6 +2826,8 @@ async def web_link_start(request):
     if account and account.is_connected() and await account.is_user_authorized():
         return web.json_response({"status": "connected", "message": "Your existing Telegram account is already connected. Its current session will be kept."},
                                  headers={"Cache-Control": "no-store"})
+    if account and not account.is_connected() and (TG_SESSION or load_linked_session()):
+        return _web_json_error("Your existing Telegram session is reconnecting. Wait for the automatic recovery before starting another login.", 409)
     try:
         data = await request.json()
         phone = re.sub(r"[\s()-]", "", str(data.get("phone", "")))
