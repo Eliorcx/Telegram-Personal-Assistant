@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS auto_replies (
  enabled INTEGER NOT NULL DEFAULT 1, first_only INTEGER NOT NULL DEFAULT 0,
  peer TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS automation_connections (
+ peer TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, connected_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS auto_reply_seen (
  peer TEXT PRIMARY KEY, first_seen TEXT NOT NULL
 );
@@ -129,7 +132,7 @@ reaction,session_hash,member,group_title,channel_title,description,voice,topic_i
 poll_question,poll_options,poll_option,quiz,multiple_choice,correct_option,latitude,longitude,contact_phone,invite_link,seconds,,contact_first_name,contact_last_name,until_seconds.
 Use a full ISO-8601 time with timezone for schedule_at. For an action requiring a
 specific message, ask for a unique phrase or message ID. If the target is ambiguous,
-ask a question. For automatic replies, target may be one group/channel name or public t.me link, or targets may contain several joined groups/channels. If no target is specified, the rule applies to all joined groups/channels. Never auto-join private invite links to create a rule. Confirm automation creation by showing its scope, trigger, and exact reply. For replies, preserve the exact target message. If the owner does not specify whether to reply directly to that message or send a new standalone message, ask. If the owner does not specify whether to mention/tag the sender, ask. If the owner does not specify whether to quote the original message in the reply text, ask. Use reply_mode="threaded" for a Telegram reply attached to the original message and reply_mode="new" for a standalone message. mention_sender and quote_original must be booleans. Never invent message content or sender identity. For send, reply, forward, media, group/channel administration, and destructive changes, prepare a confirmation before doing it. Never expose secrets.
+ask a question. For automatic replies, target may be one joined group, channel, or private chat, or targets may contain several joined chats. Each peer has independent matching and reply behavior. If no target is specified, the rule applies to all connected chats where the owner has enabled automation. Rules may target groups, channels, or private chats. Never auto-join private invite links to create a rule. Confirm automation creation by showing its scope, trigger, and exact reply. For replies, preserve the exact target message. If the owner does not specify whether to reply directly to that message or send a new standalone message, ask. If the owner does not specify whether to mention/tag the sender, ask. If the owner does not specify whether to quote the original message in the reply text, ask. Use reply_mode="threaded" for a Telegram reply attached to the original message and reply_mode="new" for a standalone message. mention_sender and quote_original must be booleans. Never invent message content or sender identity. For send, reply, forward, media, group/channel administration, and destructive changes, prepare a confirmation before doing it. Never expose secrets.
 For casual conversation use chat. Return JSON only."""
 
 
@@ -666,6 +669,31 @@ async def run_action(obj):
         return obj.get("reply", "Hello boss, how can I help you?")
     if action == "clarify":
         return obj.get("question", "Could you clarify what you want me to do?")
+    if action in ("connect_all_groups", "connect_all_chats", "connect_chat", "disconnect_chat", "disconnect_all"):
+        if action == "disconnect_all":
+            db.execute("DELETE FROM automation_connections"); db.commit()
+            return "Disconnected automation from all chats. Saved reply rules remain available."
+        if action == "connect_chat" or action == "disconnect_chat":
+            entity = await resolve(target_text)
+            if action == "disconnect_chat":
+                db.execute("DELETE FROM automation_connections WHERE peer=?", (peer_key(entity),)); db.commit()
+                return f"Disconnected from {display_name(entity)}."
+            kind = "group" if is_group_or_channel(entity) else "private"
+            db.execute("INSERT OR REPLACE INTO automation_connections(peer,title,kind,connected_at) VALUES(?,?,?,?)",
+                       (peer_key(entity), display_name(entity), kind, datetime.now(timezone.utc).isoformat()))
+            db.commit()
+            return f"Connected to {display_name(entity)} successfully. Its reply rules will run independently."
+        added = 0
+        async for dialog in account.iter_dialogs():
+            entity = dialog.entity
+            if action == "connect_all_groups" and not is_group_or_channel(entity):
+                continue
+            db.execute("INSERT OR REPLACE INTO automation_connections(peer,title,kind,connected_at) VALUES(?,?,?,?)",
+                       (peer_key(entity), display_name(entity), "group" if is_group_or_channel(entity) else "private", datetime.now(timezone.utc).isoformat()))
+            added += 1
+        db.commit()
+        label = "groups and channels" if action == "connect_all_groups" else "chats, groups, and channels"
+        return f"Connected to {added} {label}. Automation is active simultaneously."
     if action in ("list_chats", "list_groups", "list_channels", "list_private"):
         return await list_dialogs(action)
     if action == "list_contacts":
@@ -1371,11 +1399,11 @@ async def run_action(obj):
                         joined[peer_key(dialog.entity)] = dialog.entity
                 for target_value in flattened:
                     entity = await resolve(target_value)
-                    if not is_group_or_channel(entity):
-                        raise ValueError(f"{display_name(entity)} is not a group or channel. Automation targets must be groups/channels.")
+                    if not (is_group_or_channel(entity) or isinstance(entity, types.User)):
+                        raise ValueError(f"{display_name(entity)} is not a supported group, channel, or private chat.")
                     key = peer_key(entity)
                     if key not in joined:
-                        raise ValueError(f"{display_name(entity)} is not among your joined chats. Join it first, then create the rule.")
+                        raise ValueError(f"{display_name(entity)} is not among your existing chats. Open or join it first, then create the rule.")
                     if key not in scope_ids:
                         scope_ids.append(key)
                         scope_names.append(display_name(entity))
@@ -1940,13 +1968,11 @@ async def inbound_auto_reply(event):
                 await account.send_message("me", f"English translation — {translation['title']}\n\n{translated}")
             except Exception:
                 log.exception("Incoming message translation failed")
-        if event.is_private:
-            return
         chat = await event.get_chat()
-        if not (event.is_group or event.is_channel or getattr(chat, "broadcast", False)
-                or getattr(chat, "megagroup", False)):
-            return
         peer = str(event.chat_id)
+        connected = db.execute("SELECT 1 FROM automation_connections WHERE peer=?", (peer,)).fetchone()
+        if not connected:
+            return
         username = str(getattr(chat, "username", "") or "").casefold()
         body = event.raw_text.casefold()
         rows = db.execute("SELECT * FROM auto_replies WHERE enabled=1 ORDER BY id").fetchall()
